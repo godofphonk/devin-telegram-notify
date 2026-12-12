@@ -10,7 +10,10 @@ import time
 import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+sys.path.insert(0, BASE_DIR)
+import notify  # noqa: E402
+
+CONFIG_PATH = notify.CONFIG_PATH
 
 WAIT_SECONDS = int(sys.argv[1]) if len(sys.argv) > 1 else 150
 

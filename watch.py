@@ -17,7 +17,7 @@ import time
 import notify
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-WATCH_STATE_PATH = os.path.join(BASE_DIR, ".watch-state.json")
+WATCH_STATE_PATH = os.path.join(notify.DATA_DIR, ".watch-state.json")
 
 MIN_CONTENT_LEN = 10   # короткие/пустые assistant-ноды — артефакты стриминга
 MAX_KEYS_PER_SESSION = 50
@@ -163,15 +163,19 @@ def single_instance():
     """True, если это единственный запущенный экземпляр демона.
 
     Windows — именованный mutex (умирает вместе с процессом, без stale-файлов),
-    posix — pidfile с проверкой живости процесса.
+    posix — pidfile с проверкой живости процесса. Pidfile пишется на всех
+    платформах — uninstall убивает демона точечно по нему.
     """
     if os.name == "nt":
         import ctypes
 
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW(None, False, "DevinTelegramNotifyWatchMutex")
-        return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
-    pidfile = os.path.join(BASE_DIR, ".watch.pid")
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            return False
+        write_pidfile()
+        return True
+    pidfile = os.path.join(notify.DATA_DIR, ".watch.pid")
     try:
         if os.path.exists(pidfile):
             with open(pidfile) as f:
@@ -180,12 +184,16 @@ def single_instance():
             return False  # процесс жив
     except (ValueError, OSError):
         pass  # pidfile битый или процесс мёртв — захватываем
+    write_pidfile()
+    return True
+
+
+def write_pidfile():
     try:
-        with open(pidfile, "w") as f:
+        with open(os.path.join(notify.DATA_DIR, ".watch.pid"), "w") as f:
             f.write(str(os.getpid()))
     except OSError:
         pass
-    return True
 
 
 def send_settings_panel(cfg):

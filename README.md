@@ -13,57 +13,85 @@ Both paths share anti-spam state (`min_interval_seconds` per session), so a turn
 
 The agent's answer text can be delivered with the notification in three modes: `status_only` (nothing), `preview` (first ~400 chars inline, the default) or `full_text` (as a `.txt` file or inline) — see *Settings panel* below. The default is deliberately not the full text: answers may contain code, paths and occasionally secrets, and Telegram chats are not end-to-end encrypted. Independently of the mode, a redaction pass masks common token/key patterns before sending. The hook takes the answer text from the payload's `last_assistant_message` field; the watcher reads it from the final node.
 
-Details: `notify.py` reads the hook payload from stdin and sends a message via the Telegram Bot API. The chat title is looked up in the Devin Desktop `sessions.db` (read-only): among sessions with the same working directory, the freshest one by `last_activity_at` is picked — almost always the session whose turn just ended. The watcher knows the exact session row, so its titles are always correct. Settings live in `config.json` next to the scripts.
+Details: `notify.py` reads the hook payload from stdin and sends a message via the Telegram Bot API. The chat title is looked up in the Devin Desktop `sessions.db` (read-only): among sessions with the same working directory, the freshest one by `last_activity_at` is picked — almost always the session whose turn just ended. The watcher knows the exact session row, so its titles are always correct. Settings live in `config.json` in the user-data directory (`%APPDATA%\devin-telegram-notify\` or `~/.config/devin-telegram-notify/`).
 
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `notify.py` | Notification sender script (Stop hook) |
-| `watch.py` | Watcher daemon — polls `sessions.db`, covers child sessions |
-| `install-autostart.ps1` | Puts the watcher into the Startup folder (runs hidden at logon, no admin needed) |
-| `setup_chat_id.py` | One-shot helper: captures `chat_id` from the bot's first incoming message and writes it into `config.json` |
-| `config.json` | Bot token, chat_id, settings (**gitignored** — contains a secret) |
-| `config.example.json` | Template for `config.json` — copy and fill in your values |
-| `notify.log` | Delivery/error log, rotated at 1 MB (created automatically) |
-| `.last-notify.json` | Anti-spam state (created automatically) |
-| `.watch-state.json` | Watcher dedupe state (created automatically) |
-| `hook-debug.jsonl` | Hook payload/env dump — only when `debug_payload` is `true`, rotated at 1 MB |
+| `watch.py` | Watcher daemon — polls `sessions.db`, covers child sessions, serves the Telegram settings panel |
+| `ensure_watcher.py` | SessionStart hook — spawns the watcher if not running |
+| `install.py` / `uninstall.py` | Surgical hook installer/uninstaller for the manual path |
+| `setup_wizard.py` | Interactive bot token + chat_id setup |
+| `setup_chat_id.py` | Legacy one-shot chat_id helper (wizard does this now) |
+| `hooks.json` + `.devin-plugin/plugin.json` | Plugin wrapper for `devin plugins install` |
+| `install-autostart.ps1` | Optional Startup-folder optimization (not needed with SessionStart hook) |
+| `config.example.json` | Template showing all available settings |
+
+User data lives outside the repo — `%APPDATA%\devin-telegram-notify\` or `~/.config/devin-telegram-notify/`:
+
+| File | Purpose |
+|------|---------|
+| `config.json` | Bot token, chat_id, settings |
+| `notify.log` | Delivery/error log, rotated at 1 MB |
+| `.last-notify.json` | Anti-spam state |
+| `.watch-state.json` | Watcher watermark/dedupe state |
+| `hook-debug.jsonl` | Hook payload/env dump — only when `debug_payload` is `true` |
 
 ## Setup
 
-1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
-2. Copy `config.example.json` to `config.json` and paste the token.
-3. Set `chat_id` to your own Telegram user id — get it from [@userinfobot](https://t.me/userinfobot), or run `python setup_chat_id.py` and send any message (e.g. `/start`) to your bot: the script writes `chat_id` into `config.json` automatically.
-4. Register the hook in your Devin config — `%APPDATA%\devin\config.json` on Windows, `~/.config/devin/config.json` on Linux/macOS. Merge the `Stop` entry into the existing top-level `hooks` object — do **not** replace the whole file (it also holds `permissions` and other settings):
+Requires Python 3.8+ on PATH (`python` or `python3`). Three installation paths:
 
-```json
-"hooks": {
-  "Stop": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "python \"C:/path/to/notify.py\"",
-          "timeout": 15
-        }
-      ]
-    }
-  ]
-}
+### Option A — Devin plugin (recommended)
+
+```bash
+devin plugins install godofphonk/devin-telegram-notify
 ```
 
-Use `python` or `python3` (or a full path to the interpreter) — whatever launches Python 3 on your system. If a `Stop` hook already exists, add this command object to its `hooks` array instead of creating a duplicate key.
+The plugin's `hooks.json` registers both hooks automatically — no manual Devin config editing. Updates: `devin plugins update devin-telegram-notify`. Removal: `devin plugins remove devin-telegram-notify`. The plugin loads in local sessions only (CLI and Devin Desktop).
 
-5. Test manually:
+Then once, to configure the bot:
+
+```bash
+python <plugin-folder>/setup_wizard.py
+```
+
+(For `--local` installs the folder is your clone; for cloud-manifest installs find it under `devin plugins info devin-telegram-notify`.)
+
+Note: plugin hooks are currently *best effort* in Devin. If they don't fire in your build, use Option B — both can coexist, anti-spam dedupes them.
+
+### Option B — installer script (manual fallback)
+
+```bash
+git clone https://github.com/godofphonk/devin-telegram-notify
+cd devin-telegram-notify
+python install.py
+python setup_wizard.py
+```
+
+`install.py` surgically merges the `Stop` and `SessionStart` hooks into your Devin user config (`%APPDATA%\devin\config.json` on Windows, `~/.config/devin/config.json` on Linux/macOS) **without touching existing hooks or permissions**, backs up the config first, and starts the watcher. It's idempotent. `uninstall.py` removes the hooks the same surgical way and stops the watcher.
+
+### What the wizard does
+
+`setup_wizard.py` is the only manual step anywhere: it asks for the bot token (from [@BotFather](https://t.me/BotFather)), validates it, then captures your `chat_id` automatically (you just message the bot) or accepts it manually (get it from [@userinfobot](https://t.me/userinfobot)). It writes the config to the user-data directory and sends a test notification. Everything else — answer mode, format, redaction — is adjusted later in Telegram via the ⚙️ button or `/settings`.
+
+### Where things live
+
+- **Code** — the repo/plugin folder, disposable and updatable.
+- **Your data** — `%APPDATA%\devin-telegram-notify\` (Windows) or `~/.config/devin-telegram-notify/` (Linux/macOS): `config.json` (token!), `notify.log`, state files. Updates never touch it; uninstall leaves it behind. Legacy installs are migrated automatically on first run.
+
+### The watcher, autostart-free
+
+No Startup-folder or systemd setup is needed: a `SessionStart` hook runs `ensure_watcher.py` at the start of every Devin session, which spawns the watcher if it's not running (singleton-protected). `install-autostart.ps1` remains as an optional optimization if you want notifications before the first Devin session of the day.
+
+### Manual test
 
 ```bash
 echo '{"session_id":"test-123"}' | python notify.py
 ```
 
-You should receive a Telegram message and a `sent` line should appear in `notify.log`.
-
-With `"message_lang": "en"` the message looks like this:
+You should receive a Telegram message and a `sent` line should appear in `notify.log` (in the user-data directory). With `"message_lang": "en"`:
 
 ```
 Devin finished a turn
@@ -72,14 +100,6 @@ Chat: fix-login-bug
 Project: /home/you/projects/myapp
 Time: 2026-12-12 19:48:00
 ```
-
-6. (Recommended — required for child sessions) Register the watcher daemon so it starts at logon:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File install-autostart.ps1
-```
-
-Or just run it manually in the background: `pythonw watch.py`. Without the watcher you still get notifications for regular sessions, but **not for child sessions**.
 
 ## Configuration (`config.json`)
 
@@ -119,8 +139,8 @@ Taps are applied instantly and persisted to `config.json`. The panel is served b
 
 ## Troubleshooting
 
-- **No message arrives** — check `notify.log` next to the script: it records `sent` lines and errors. Verify the hook fires by running the manual test above.
-- **No notifications from child sessions** — the watcher is not running. Check `notify.log` for `watch: started`; start it with `pythonw watch.py` or install autostart. (The Stop hook never fires for child sessions — that is a Devin limitation.)
+- **No message arrives** — check `notify.log` in the user-data directory: it records `sent` lines and errors. Verify the hook fires by running the manual test above.
+- **No notifications from child sessions** — the watcher is not running. Check `notify.log` for `watch: started`; it auto-starts via the SessionStart hook — or run `pythonw watch.py` manually. (The Stop hook never fires for child sessions — that is a Devin limitation.)
 - **`telegram api error` in the log** — wrong `bot_token` or `chat_id`. Re-check the token with @BotFather and re-run `setup_chat_id.py` if needed.
 - **The chat shows a session id instead of a title** — `sessions.db` was not found. Set `sessions_db` in `config.json` to its path, or ignore it — notifications still work.
 - **Too frequent notifications** — raise `min_interval_seconds` (anti-spam is per session).

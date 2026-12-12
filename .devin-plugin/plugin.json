@@ -1,0 +1,9 @@
+{
+  "name": "devin-telegram-notify",
+  "version": "0.2.0",
+  "description": "Telegram notifications when local Devin agents finish a turn, with answer text delivery, secret redaction and a Telegram settings panel",
+  "license": "MIT",
+  "keywords": ["telegram", "notifications", "hooks"],
+  "platforms": ["local"],
+  "skills": []
+}

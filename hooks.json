@@ -1,0 +1,24 @@
+{
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python \"${PLUGIN_ROOT}/notify.py\" || python3 \"${PLUGIN_ROOT}/notify.py\" || py \"${PLUGIN_ROOT}/notify.py\"",
+          "timeout": 15
+        }
+      ]
+    }
+  ],
+  "SessionStart": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python \"${PLUGIN_ROOT}/ensure_watcher.py\" || python3 \"${PLUGIN_ROOT}/ensure_watcher.py\" || py \"${PLUGIN_ROOT}/ensure_watcher.py\"",
+          "timeout": 5
+        }
+      ]
+    }
+  ]
+}

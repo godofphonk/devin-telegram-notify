@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Установщик devin-telegram-notify: хирургически мержит хуки в user config Devin.
+
+Что делает:
+  1. Переносит пользовательские данные в user-data каталог (миграция legacy).
+  2. Добавляет Stop-hook (notify.py) и SessionStart-hook (ensure_watcher.py)
+     в конфиг Devin, НЕ трогая существующие хуки и настройки.
+  3. Запускает watcher сразу, без перезагрузки.
+  4. Подсказывает следующий шаг — setup_wizard.py, если бот ещё не настроен.
+
+Идемпотентен: повторный запуск ничего не дублирует. Бэкап конфига — рядом
+с оригиналом с timestamp.
+"""
+import json
+import os
+import shutil
+import sys
+from datetime import datetime
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+sys.path.insert(0, BASE_DIR)
+import notify  # noqa: E402 — импорт сам выполняет миграцию legacy-данных
+import ensure_watcher  # noqa: E402
+
+SCRIPTS = {
+    "Stop": ("notify.py", 15),
+    "SessionStart": ("ensure_watcher.py", 5),
+}
+
+
+def devin_config_path():
+    """User-level конфиг Devin по платформе."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "devin", "config.json")
+    return os.path.join(os.path.expanduser("~"), ".config", "devin", "config.json")
+
+
+def hook_command(script_name):
+    """Команда хука: bare python с каскадом fallback.
+
+    Почему не абсолютный путь к интерпретатору в кавычках: cmd.exe не умеет
+    исполнять quoted first token ("C:\\...\\python.exe" — «не является
+    командой»), а голые python/python3/py резолвятся. Каскад нужен потому что
+    на Linux/macOS часто есть только python3, а py — надёжный лаунчер Windows.
+    Прямые слэши в пути скрипта работают везде.
+    """
+    script = os.path.join(BASE_DIR, script_name).replace("\\", "/")
+    return 'python "{0}" || python3 "{0}" || py "{0}"'.format(script)
+
+
+def load_devin_config(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def merge_hooks(cfg):
+    """Добавляет наши хуки в конфиг, не дублируя. Возвращает список изменений."""
+    hooks = cfg.setdefault("hooks", {})
+    changes = []
+    for event, (script, timeout) in SCRIPTS.items():
+        cmd = hook_command(script)
+        entries = hooks.setdefault(event, [])
+        # дедупликация по абсолютному пути скрипта (совпадение по голому имени
+        # файла нельзя использовать — чужой notify.py помешал бы установке)
+        script_abs = os.path.join(BASE_DIR, script).replace("\\", "/").lower()
+        present = any(
+            script_abs in (h.get("command") or "").replace("\\", "/").lower()
+            for entry in entries
+            for h in entry.get("hooks", [])
+        )
+        if not present:
+            entries.append({"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]})
+            changes.append("{} -> {}".format(event, script))
+    return changes
+
+
+def main():
+    print("devin-telegram-notify installer")
+    print("================================")
+
+    cfg_path = devin_config_path()
+    cfg = load_devin_config(cfg_path)
+
+    if os.path.exists(cfg_path):
+        backup = cfg_path + ".bak-{}".format(datetime.now().strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(cfg_path, backup)
+        print("backup: {}".format(backup))
+
+    changes = merge_hooks(cfg)
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    tmp = cfg_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, cfg_path)
+
+    if changes:
+        for c in changes:
+            print("hook added: {}".format(c))
+    else:
+        print("hooks already present — nothing to merge")
+
+    # user-data каталог и миграция уже выполнены при импорте notify
+    print("user data: {}".format(notify.DATA_DIR))
+
+    # watcher — сразу, без перезагрузки
+    try:
+        ensure_watcher.main()
+        print("watcher: started (auto-starts on every Devin session from now on)")
+    except Exception as e:
+        print("watcher start failed: {}".format(e))
+
+    app_cfg = notify.load_config()
+    if not app_cfg.get("bot_token") or not app_cfg.get("chat_id"):
+        print()
+        print("NEXT STEP: run  python setup_wizard.py  — bot token and chat_id setup")
+    else:
+        print("bot already configured — done!")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except Exception as e:
+        print("install error: {}".format(e))
+        sys.exit(1)

@@ -14,12 +14,58 @@ import urllib.request
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-STATE_PATH = os.path.join(BASE_DIR, ".last-notify.json")
-LOG_PATH = os.path.join(BASE_DIR, "notify.log")
-DEBUG_PATH = os.path.join(BASE_DIR, "hook-debug.jsonl")
+
+
+def user_data_dir():
+    """Каталог пользовательских данных: конфиг, логи, state.
+
+    Код плагина/репозитория может обновляться и пересоздаваться, поэтому
+    секреты и состояние живут отдельно: %APPDATA%\\devin-telegram-notify
+    на Windows, ~/.config/devin-telegram-notify на Linux/macOS.
+    """
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "devin-telegram-notify")
+    return os.path.join(os.path.expanduser("~"), ".config", "devin-telegram-notify")
+
+
+DATA_DIR = user_data_dir()
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+STATE_PATH = os.path.join(DATA_DIR, ".last-notify.json")
+LOG_PATH = os.path.join(DATA_DIR, "notify.log")
+DEBUG_PATH = os.path.join(DATA_DIR, "hook-debug.jsonl")
 
 MAX_LOG_BYTES = 1024 * 1024
+
+# файлы пользовательских данных, которые раньше лежали рядом со скриптами
+DATA_FILES = (
+    "config.json", "notify.log", "notify.log.1",
+    "hook-debug.jsonl", "hook-debug.jsonl.1",
+    ".last-notify.json", ".watch-state.json", ".watch.pid",
+)
+
+
+def migrate_legacy_data():
+    """Переносит данные из каталога скриптов (legacy layout) в DATA_DIR.
+
+    Идемпотентно: каждый файл переносится, только если целевого ещё нет.
+    """
+    import shutil
+    moved = []
+    for name in DATA_FILES:
+        src = os.path.join(BASE_DIR, name)
+        dst = os.path.join(DATA_DIR, name)
+        if os.path.exists(src) and not os.path.exists(dst):
+            try:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                shutil.move(src, dst)
+                moved.append(name)
+            except Exception:
+                pass
+    return moved
+
+
+migrate_legacy_data()
 
 # Префиксы названий служебных сессий Devin (авто-генерация названия чата и т.п.) —
 # их завершение не является работой пользовательского чата, уведомление не шлём.
@@ -28,6 +74,7 @@ INTERNAL_TITLE_PREFIXES = ("Output a summary",)
 
 def log(msg):
     try:
+        os.makedirs(DATA_DIR, exist_ok=True)
         if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
             os.replace(LOG_PATH, LOG_PATH + ".1")
         with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -53,8 +100,11 @@ def save_state(state):
 
 
 def load_config():
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
 
 
 def antispam_check(session_id, min_interval):
@@ -331,6 +381,7 @@ def save_config_keys(updates):
     except Exception:
         cfg = {}
     cfg.update(updates)
+    os.makedirs(DATA_DIR, exist_ok=True)
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
