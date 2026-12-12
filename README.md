@@ -1,6 +1,6 @@
 # devin-telegram-notify
 
-Telegram notifications when [Devin](https://devin.ai) finishes a turn — triggered by the `Stop` hook event (end of an agent turn).
+Telegram notifications when [Devin](https://devin.ai) — the AI coding agent — finishes a turn. Powered by Devin's `Stop` hook (end-of-turn event); requires Devin installed with hooks support.
 
 ## How it works
 
@@ -25,7 +25,7 @@ Telegram notifications when [Devin](https://devin.ai) finishes a turn — trigge
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
 2. Copy `config.example.json` to `config.json` and paste the token.
 3. Run `python setup_chat_id.py`, then send any message (e.g. `/start`) to your bot in Telegram — the script writes `chat_id` into `config.json`.
-4. Register the hook in your Devin config — `%APPDATA%\devin\config.json` on Windows, `~/.config/devin/config.json` on Linux/macOS:
+4. Register the hook in your Devin config — `%APPDATA%\devin\config.json` on Windows, `~/.config/devin/config.json` on Linux/macOS. Merge the `Stop` entry into the existing top-level `hooks` object — do **not** replace the whole file (it also holds `permissions` and other settings):
 
 ```json
 "hooks": {
@@ -43,6 +43,8 @@ Telegram notifications when [Devin](https://devin.ai) finishes a turn — trigge
 }
 ```
 
+Use `python` or `python3` (or a full path to the interpreter) — whatever launches Python 3 on your system. If a `Stop` hook already exists, add this command object to its `hooks` array instead of creating a duplicate key.
+
 5. Test manually:
 
 ```bash
@@ -50,6 +52,16 @@ echo '{"session_id":"test-123"}' | python notify.py
 ```
 
 You should receive a Telegram message and a `sent` line should appear in `notify.log`.
+
+With `"message_lang": "en"` the message looks like this:
+
+```
+Devin finished a turn
+
+Chat: fix-login-bug
+Project: /home/you/projects/myapp
+Time: 2026-12-12 19:48:00
+```
 
 ## Configuration (`config.json`)
 
@@ -59,13 +71,21 @@ You should receive a Telegram message and a `sent` line should appear in `notify
 | `bot_token` | Token from @BotFather |
 | `chat_id` | Where to send (your personal chat id with the bot) |
 | `min_interval_seconds` | Anti-spam: at most one notification per N seconds **per session**. `0` — always send |
-| `sessions_db` | Optional: path to `sessions.db` if it is non-standard |
+| `sessions_db` | Optional: path to `sessions.db` — set this if chat titles show up as session ids (non-Windows installs) |
+| `message_lang` | `"ru"` (default) or `"en"` — language of the notification text |
 | `debug_payload` | `true` dumps the hook payload and env to `hook-debug.jsonl` (debugging) |
 
 ## Disabling
 
 - Temporarily: set `"enabled": false` in `config.json`.
 - Permanently: remove the `Stop` block from the `hooks` key in your Devin config.
+
+## Troubleshooting
+
+- **No message arrives** — check `notify.log` next to the script: it records `sent` lines and errors. Verify the hook fires by running the manual test above.
+- **`telegram api error` in the log** — wrong `bot_token` or `chat_id`. Re-check the token with @BotFather and re-run `setup_chat_id.py` if needed.
+- **The chat shows a session id instead of a title** — `sessions.db` was not found. Set `sessions_db` in `config.json` to its path, or ignore it — notifications still work.
+- **Too frequent notifications** — raise `min_interval_seconds` (anti-spam is per session).
 
 ## Security
 
@@ -76,7 +96,7 @@ You should receive a Telegram message and a `sent` line should appear in `notify
 
 ## Requirements
 
-Python 3.8+, standard library only — no dependencies. Developed on Windows; should work on Linux/macOS as well.
+Python 3.8+, standard library only — no dependencies. Chat-title lookup reads Devin Desktop's `sessions.db`; on non-Windows systems the default paths may not match your install — set `sessions_db` in `config.json` if needed.
 
 ## License
 

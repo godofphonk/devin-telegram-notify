@@ -47,6 +47,22 @@ def save_state(state):
         log("state save error: {}".format(e))
 
 
+def find_sessions_db():
+    """Ищет sessions.db Devin Desktop в стандартных местах по платформам."""
+    appdata = os.environ.get("APPDATA")
+    home = os.path.expanduser("~")
+    candidates = (
+        [os.path.join(appdata, "devin", "cli", "sessions.db")] if appdata else []
+    ) + [
+        os.path.join(home, ".config", "devin", "cli", "sessions.db"),
+        os.path.join(home, ".local", "share", "devin", "cli", "sessions.db"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[0] if candidates else ""
+
+
 def resolve_session_title(project_dir, cfg):
     """Ищет название чата в sessions.db Devin Desktop (только чтение).
 
@@ -57,10 +73,8 @@ def resolve_session_title(project_dir, cfg):
     try:
         import sqlite3
 
-        db = cfg.get("sessions_db") or os.path.join(
-            os.environ.get("APPDATA", ""), "devin", "cli", "sessions.db"
-        )
-        if not os.path.exists(db):
+        db = cfg.get("sessions_db") or find_sessions_db()
+        if not db or not os.path.exists(db):
             return None, None
         con = sqlite3.connect(
             "file:{}?mode=ro".format(db.replace("\\", "/")), uri=True, timeout=3
@@ -155,10 +169,18 @@ def main():
     if len(chat_name) > 150:
         chat_name = chat_name[:147] + "..."
 
-    text = "Devin завершил работу\n\nЧат: {}\nПроект: {}\nВремя: {}".format(
-        chat_name,
-        project_dir,
-        datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+    if cfg.get("message_lang") == "en":
+        head, l_chat, l_proj, l_time = (
+            "Devin finished a turn", "Chat", "Project", "Time",
+        )
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        head, l_chat, l_proj, l_time = (
+            "Devin завершил работу", "Чат", "Проект", "Время",
+        )
+        ts = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    text = "{}\n\n{}: {}\n{}: {}\n{}: {}".format(
+        head, l_chat, chat_name, l_proj, project_dir, l_time, ts
     )
 
     data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
