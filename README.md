@@ -24,7 +24,7 @@ Telegram notifications when [Devin](https://devin.ai) — the AI coding agent �
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
 2. Copy `config.example.json` to `config.json` and paste the token.
-3. Run `python setup_chat_id.py`, then send any message (e.g. `/start`) to your bot in Telegram — the script writes `chat_id` into `config.json`.
+3. Set `chat_id` to your own Telegram user id — get it from [@userinfobot](https://t.me/userinfobot), or run `python setup_chat_id.py` and send any message (e.g. `/start`) to your bot: the script writes `chat_id` into `config.json` automatically.
 4. Register the hook in your Devin config — `%APPDATA%\devin\config.json` on Windows, `~/.config/devin/config.json` on Linux/macOS. Merge the `Stop` entry into the existing top-level `hooks` object — do **not** replace the whole file (it also holds `permissions` and other settings):
 
 ```json
@@ -89,7 +89,7 @@ Time: 2026-12-12 19:48:00
 
 ## Security
 
-- Notifications go strictly to one hardcoded `chat_id` (your personal chat) — nobody else receives anything.
+- Notifications go strictly to one hardcoded `chat_id` — use your personal user id (from @userinfobot), not a group or channel: everyone in that chat would see your session titles and project paths. Nobody else receives anything.
 - The bot is not a server: incoming messages from anyone just sit unread in Telegram's queue — they affect nothing and trigger nothing. There is no way to meaningfully "talk" to the bot — it only sends.
 - The only secret is the token in `config.json`: whoever has it can post as the bot. `config.json` is excluded from git via `.gitignore` — never publish or commit it.
 - If the token leaks — revoke it via @BotFather (`/revoke`) and put the new one in `config.json`.
