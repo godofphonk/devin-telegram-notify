@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Stop-hook для Devin: отправляет уведомление в Telegram, когда агент завершает ход.
+
+Читает JSON-payload хука из stdin, настройки — из config.json рядом со скриптом.
+Имя чата берёт из sessions.db Devin Desktop (read-only), fallback — id из payload.
+Никогда не завершается с ошибкой (exit 0), чтобы не мешать работе агента.
+"""
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+STATE_PATH = os.path.join(BASE_DIR, ".last-notify.json")
+LOG_PATH = os.path.join(BASE_DIR, "notify.log")
+DEBUG_PATH = os.path.join(BASE_DIR, "hook-debug.jsonl")
+
+# Префиксы названий служебных сессий Devin (авто-генерация названия чата и т.п.) —
+# их завершение не является работой пользовательского чата, уведомление не шлём.
+INTERNAL_TITLE_PREFIXES = ("Output a summary",)
+
+
+def log(msg):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("{} {}\n".format(datetime.now().isoformat(timespec="seconds"), msg))
+    except Exception:
+        pass
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    try:
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception as e:
+        log("state save error: {}".format(e))
+
+
+def resolve_session_title(project_dir, cfg):
+    """Ищет название чата в sessions.db Devin Desktop (только чтение).
+
+    Стратегия: среди сессий с тем же working_directory берём самую свежую
+    по last_activity_at — сессия, чей ход только что завершился, свежая по определению.
+    Возвращает (title_or_none, slug_or_none).
+    """
+    try:
+        import sqlite3
+
+        db = cfg.get("sessions_db") or os.path.join(
+            os.environ.get("APPDATA", ""), "devin", "cli", "sessions.db"
+        )
+        if not os.path.exists(db):
+            return None, None
+        con = sqlite3.connect(
+            "file:{}?mode=ro".format(db.replace("\\", "/")), uri=True, timeout=3
+        )
+        rows = list(
+            con.execute(
+                "SELECT id, title, working_directory, last_activity_at FROM sessions"
+            )
+        )
+        con.close()
+
+        norm = lambda p: os.path.normcase(os.path.normpath(p or ""))
+        best = None
+        for sid, title, wdir, act in rows:
+            # служебные сессии не участвуют в подборе вовсе — иначе сразу после
+            # генерации названия они оказываются «самыми свежими» в каталоге
+            if title and title.startswith(INTERNAL_TITLE_PREFIXES):
+                continue
+            if norm(wdir) == norm(project_dir):
+                if best is None or (act or 0) > (best[3] or 0):
+                    best = (sid, title, wdir, act)
+        if best:
+            return best[1] or None, best[0]
+    except Exception as e:
+        log("title resolve error: {}".format(e))
+    return None, None
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        payload = {}
+
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    project_dir = os.environ.get("DEVIN_PROJECT_DIR", "").strip() or os.getcwd()
+
+    if cfg.get("debug_payload"):
+        try:
+            dbg = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "payload": payload,
+                "cwd": os.getcwd(),
+                "env": {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k.upper().startswith(("DEVIN", "AI_AGENT"))
+                },
+            }
+            with open(DEBUG_PATH, "a", encoding="utf-8", errors="replace") as f:
+                f.write(json.dumps(dbg, ensure_ascii=False) + "\n")
+        except Exception as e:
+            log("debug dump error: {}".format(e))
+
+    if not cfg.get("enabled", True):
+        return
+
+    token = cfg.get("bot_token", "")
+    chat_id = cfg.get("chat_id", "")
+    if not token or not chat_id:
+        log("bot_token или chat_id не заполнены в config.json")
+        return
+
+    session_id = payload.get("session_id") or ""
+
+    title, slug = resolve_session_title(project_dir, cfg)
+
+    # Служебные сессии Devin (генерация названия чата и т.п.) — пропускаем молча
+    skip_prefixes = tuple(cfg.get("skip_title_prefixes") or ()) + INTERNAL_TITLE_PREFIXES
+    if title and title.startswith(skip_prefixes):
+        log("skip internal session: {!r} проект {}".format(title[:60], project_dir))
+        return
+
+    # Антиспам: не чаще, чем раз в min_interval_seconds на одну сессию (0 = выключено)
+    min_interval = int(cfg.get("min_interval_seconds", 0) or 0)
+    if min_interval > 0 and session_id:
+        now = datetime.now().timestamp()
+        state = load_state()
+        last = float(state.get(session_id, 0))
+        if now - last < min_interval:
+            return
+        state[session_id] = now
+        # не раздуваем файл: храним только последние 50 сессий
+        if len(state) > 50:
+            state = dict(sorted(state.items(), key=lambda kv: kv[1])[-50:])
+        save_state(state)
+
+    chat_name = title or slug or (session_id[:12] if session_id else "?")
+    if len(chat_name) > 150:
+        chat_name = chat_name[:147] + "..."
+
+    text = "Devin завершил работу\n\nЧат: {}\nПроект: {}\nВремя: {}".format(
+        chat_name,
+        project_dir,
+        datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+    )
+
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.telegram.org/bot{}/sendMessage".format(token), data=data
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    if not result.get("ok"):
+        log("telegram api error: {}".format(result))
+    else:
+        log("sent: чат {!r} проект {}".format(chat_name, project_dir))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        log("error: {}".format(e))
+    sys.exit(0)

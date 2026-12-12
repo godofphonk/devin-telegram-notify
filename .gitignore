@@ -1,0 +1,17 @@
+# Секреты — не коммитить (токен бота, см. README «Безопасность»)
+config.json
+.env
+
+# Runtime-артефакты скрипта (создаются автоматически)
+notify.log
+.last-notify.json
+hook-debug.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS / редакторы
+Thumbs.db
+Desktop.ini
+.DS_Store
