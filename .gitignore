@@ -4,8 +4,10 @@ config.json
 
 # Runtime-артефакты скрипта (создаются автоматически)
 notify.log
+notify.log.1
 .last-notify.json
 hook-debug.jsonl
+hook-debug.jsonl.1
 
 # Python
 __pycache__/

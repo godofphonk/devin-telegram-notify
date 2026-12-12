@@ -17,8 +17,9 @@ Telegram notifications when [Devin](https://devin.ai) — the AI coding agent �
 | `setup_chat_id.py` | One-shot helper: captures `chat_id` from the bot's first incoming message and writes it into `config.json` |
 | `config.json` | Bot token, chat_id, settings (**gitignored** — contains a secret) |
 | `config.example.json` | Template for `config.json` — copy and fill in your values |
-| `notify.log` | Delivery/error log (created automatically) |
+| `notify.log` | Delivery/error log, rotated at 1 MB (created automatically) |
 | `.last-notify.json` | Anti-spam state (created automatically) |
+| `hook-debug.jsonl` | Hook payload/env dump — only when `debug_payload` is `true`, rotated at 1 MB |
 
 ## Setup
 
@@ -71,8 +72,9 @@ Time: 2026-12-12 19:48:00
 | `bot_token` | Token from @BotFather |
 | `chat_id` | Where to send (your personal chat id with the bot) |
 | `min_interval_seconds` | Anti-spam: at most one notification per N seconds **per session**. `0` — always send |
-| `sessions_db` | Optional: path to `sessions.db` — set this if chat titles show up as session ids (non-Windows installs) |
+| `sessions_db` | Optional: path to `sessions.db` (absolute, or relative to the script folder) — set this if chat titles show up as session ids (non-Windows installs) |
 | `message_lang` | `"ru"` (default) or `"en"` — language of the notification text |
+| `skip_title_prefixes` | Optional list of chat-title prefixes to silence — internal Devin sessions are always skipped |
 | `debug_payload` | `true` dumps the hook payload and env to `hook-debug.jsonl` (debugging) |
 
 ## Disabling

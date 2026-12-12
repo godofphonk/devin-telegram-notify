@@ -18,6 +18,8 @@ STATE_PATH = os.path.join(BASE_DIR, ".last-notify.json")
 LOG_PATH = os.path.join(BASE_DIR, "notify.log")
 DEBUG_PATH = os.path.join(BASE_DIR, "hook-debug.jsonl")
 
+MAX_LOG_BYTES = 1024 * 1024
+
 # Префиксы названий служебных сессий Devin (авто-генерация названия чата и т.п.) —
 # их завершение не является работой пользовательского чата, уведомление не шлём.
 INTERNAL_TITLE_PREFIXES = ("Output a summary",)
@@ -25,6 +27,8 @@ INTERNAL_TITLE_PREFIXES = ("Output a summary",)
 
 def log(msg):
     try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write("{} {}\n".format(datetime.now().isoformat(timespec="seconds"), msg))
     except Exception:
@@ -73,11 +77,17 @@ def resolve_session_title(project_dir, cfg):
     try:
         import sqlite3
 
-        db = cfg.get("sessions_db") or find_sessions_db()
+        db = cfg.get("sessions_db")
+        if db and not os.path.isabs(db):
+            db = os.path.join(BASE_DIR, db)
+        db = db or find_sessions_db()
         if not db or not os.path.exists(db):
             return None, None
         con = sqlite3.connect(
-            "file:{}?mode=ro".format(db.replace("\\", "/")), uri=True, timeout=3
+            "file:{}?mode=ro".format(
+                urllib.parse.quote(db.replace("\\", "/"), safe=":/")
+            ),
+            uri=True, timeout=3,
         )
         rows = list(
             con.execute(
@@ -127,6 +137,11 @@ def main():
                     if k.upper().startswith(("DEVIN", "AI_AGENT"))
                 },
             }
+            if (
+                os.path.exists(DEBUG_PATH)
+                and os.path.getsize(DEBUG_PATH) > MAX_LOG_BYTES
+            ):
+                os.replace(DEBUG_PATH, DEBUG_PATH + ".1")
             with open(DEBUG_PATH, "a", encoding="utf-8", errors="replace") as f:
                 f.write(json.dumps(dbg, ensure_ascii=False) + "\n")
         except Exception as e:
