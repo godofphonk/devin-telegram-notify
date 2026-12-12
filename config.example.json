@@ -4,5 +4,8 @@
   "chat_id": "",
   "min_interval_seconds": 30,
   "message_lang": "en",
+  "watch_enabled": true,
+  "watch_interval_seconds": 15,
+  "watch_quiet_seconds": 10,
   "debug_payload": false
 }

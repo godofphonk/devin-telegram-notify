@@ -51,6 +51,64 @@ def save_state(state):
         log("state save error: {}".format(e))
 
 
+def load_config():
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def antispam_check(session_id, min_interval):
+    """True, если слать можно (и фиксирует отправку в .last-notify.json).
+    Без session_id или при min_interval=0 — всегда True."""
+    if min_interval <= 0 or not session_id:
+        return True
+    now = datetime.now().timestamp()
+    state = load_state()
+    last = float(state.get(session_id, 0))
+    if now - last < min_interval:
+        return False
+    state[session_id] = now
+    # не раздуваем файл: храним только последние 50 сессий
+    if len(state) > 50:
+        state = dict(sorted(state.items(), key=lambda kv: kv[1])[-50:])
+    save_state(state)
+    return True
+
+
+def send_telegram(cfg, text):
+    """Шлёт сообщение в Telegram. True при успехе, ошибки пишет в лог."""
+    token = cfg.get("bot_token", "")
+    chat_id = cfg.get("chat_id", "")
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.telegram.org/bot{}/sendMessage".format(token), data=data
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    if not result.get("ok"):
+        log("telegram api error: {}".format(result))
+        return False
+    return True
+
+
+def format_message(cfg, chat_name, project_dir):
+    """Текст уведомления с учётом message_lang."""
+    if len(chat_name) > 150:
+        chat_name = chat_name[:147] + "..."
+    if cfg.get("message_lang") == "en":
+        head, l_chat, l_proj, l_time = (
+            "Devin finished a turn", "Chat", "Project", "Time",
+        )
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        head, l_chat, l_proj, l_time = (
+            "Devin завершил работу", "Чат", "Проект", "Время",
+        )
+        ts = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    return "{}\n\n{}: {}\n{}: {}\n{}: {}".format(
+        head, l_chat, chat_name, l_proj, project_dir, l_time, ts
+    )
+
+
 def find_sessions_db():
     """Ищет sessions.db Devin Desktop в стандартных местах по платформам."""
     appdata = os.environ.get("APPDATA")
@@ -75,20 +133,9 @@ def resolve_session_title(project_dir, cfg):
     Возвращает (title_or_none, slug_or_none).
     """
     try:
-        import sqlite3
-
-        db = cfg.get("sessions_db")
-        if db and not os.path.isabs(db):
-            db = os.path.join(BASE_DIR, db)
-        db = db or find_sessions_db()
-        if not db or not os.path.exists(db):
+        con = open_sessions_db(cfg)
+        if con is None:
             return None, None
-        con = sqlite3.connect(
-            "file:{}?mode=ro".format(
-                urllib.parse.quote(db.replace("\\", "/"), safe=":/")
-            ),
-            uri=True, timeout=3,
-        )
         rows = list(
             con.execute(
                 "SELECT id, title, working_directory, last_activity_at FROM sessions"
@@ -113,6 +160,46 @@ def resolve_session_title(project_dir, cfg):
     return None, None
 
 
+def resolve_db_path(cfg):
+    """Путь к sessions.db: из конфига (относительный — от папки скрипта) или автопоиск."""
+    db = cfg.get("sessions_db")
+    if db and not os.path.isabs(db):
+        db = os.path.join(BASE_DIR, db)
+    return db or find_sessions_db()
+
+
+def open_sessions_db(cfg):
+    """Соединение с sessions.db read-only или None."""
+    import sqlite3
+
+    db = resolve_db_path(cfg)
+    if not db or not os.path.exists(db):
+        return None
+    return sqlite3.connect(
+        "file:{}?mode=ro".format(
+            urllib.parse.quote(db.replace("\\", "/"), safe=":/")
+        ),
+        uri=True, timeout=3,
+    )
+
+
+def session_is_hidden(session_id, cfg):
+    """True, если сессия скрытая (служебная: генерация заголовков, саммари
+    для дочерних сессий) — по флагу hidden в sessions.db."""
+    if not session_id:
+        return False
+    try:
+        con = open_sessions_db(cfg)
+        if con is None:
+            return False
+        row = con.execute("SELECT hidden FROM sessions WHERE id=?", (session_id,)).fetchone()
+        con.close()
+        return bool(row and row[0])
+    except Exception as e:
+        log("hidden check error: {}".format(e))
+        return False
+
+
 def main():
     raw = sys.stdin.read()
     try:
@@ -120,8 +207,7 @@ def main():
     except Exception:
         payload = {}
 
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        cfg = json.load(f)
+    cfg = load_config()
 
     project_dir = os.environ.get("DEVIN_PROJECT_DIR", "").strip() or os.getcwd()
 
@@ -158,6 +244,11 @@ def main():
 
     session_id = payload.get("session_id") or ""
 
+    # Скрытые служебные сессии (генерация саммари/заголовков) — пропускаем
+    if session_is_hidden(session_id, cfg):
+        log("skip hidden session: {}".format(session_id))
+        return
+
     title, slug = resolve_session_title(project_dir, cfg)
 
     # Служебные сессии Devin (генерация названия чата и т.п.) — пропускаем молча
@@ -168,45 +259,13 @@ def main():
 
     # Антиспам: не чаще, чем раз в min_interval_seconds на одну сессию (0 = выключено)
     min_interval = int(cfg.get("min_interval_seconds", 0) or 0)
-    if min_interval > 0 and session_id:
-        now = datetime.now().timestamp()
-        state = load_state()
-        last = float(state.get(session_id, 0))
-        if now - last < min_interval:
-            return
-        state[session_id] = now
-        # не раздуваем файл: храним только последние 50 сессий
-        if len(state) > 50:
-            state = dict(sorted(state.items(), key=lambda kv: kv[1])[-50:])
-        save_state(state)
+    if not antispam_check(session_id, min_interval):
+        return
 
     chat_name = title or slug or (session_id[:12] if session_id else "?")
-    if len(chat_name) > 150:
-        chat_name = chat_name[:147] + "..."
+    text = format_message(cfg, chat_name, project_dir)
 
-    if cfg.get("message_lang") == "en":
-        head, l_chat, l_proj, l_time = (
-            "Devin finished a turn", "Chat", "Project", "Time",
-        )
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    else:
-        head, l_chat, l_proj, l_time = (
-            "Devin завершил работу", "Чат", "Проект", "Время",
-        )
-        ts = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-    text = "{}\n\n{}: {}\n{}: {}\n{}: {}".format(
-        head, l_chat, chat_name, l_proj, project_dir, l_time, ts
-    )
-
-    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.telegram.org/bot{}/sendMessage".format(token), data=data
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
-    if not result.get("ok"):
-        log("telegram api error: {}".format(result))
-    else:
+    if send_telegram(cfg, text):
         log("sent: чат {!r} проект {}".format(chat_name, project_dir))
 
 

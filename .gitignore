@@ -8,6 +8,8 @@ notify.log.1
 .last-notify.json
 hook-debug.jsonl
 hook-debug.jsonl.1
+.watch-state.json
+.watch.pid
 
 # Python
 __pycache__/
