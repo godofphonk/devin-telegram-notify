@@ -20,7 +20,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WATCH_STATE_PATH = os.path.join(BASE_DIR, ".watch-state.json")
 
 MIN_CONTENT_LEN = 10   # короткие/пустые assistant-ноды — артефакты стриминга
-SCAN_NODES = 100       # сколько последних нод сессии сканировать на финал
 MAX_KEYS_PER_SESSION = 50
 MAX_SESSIONS_IN_STATE = 100
 
@@ -28,49 +27,62 @@ MAX_SESSIONS_IN_STATE = 100
 def load_watch_state():
     try:
         with open(WATCH_STATE_PATH, encoding="utf-8") as f:
-            return json.load(f)
+            state = json.load(f)
+        if isinstance(state, dict) and "sessions" in state:
+            return state
     except Exception:
-        return {}
+        pass
+    return {"gwm": 0, "sessions": {}}
 
 
 def save_watch_state(state):
     try:
-        if len(state) > MAX_SESSIONS_IN_STATE:
-            state = dict(list(state.items())[-MAX_SESSIONS_IN_STATE:])
+        ss = state.get("sessions")
+        if ss and len(ss) > MAX_SESSIONS_IN_STATE:
+            state["sessions"] = dict(list(ss.items())[-MAX_SESSIONS_IN_STATE:])
         with open(WATCH_STATE_PATH, "w", encoding="utf-8") as f:
             json.dump(state, f)
     except Exception as e:
         notify.log("watch state save error: {}".format(e))
 
 
-def newest_final(con, session_id):
-    """Новейшая финальная assistant-нода сессии: без tool_calls, с текстом.
+def scan_new_rows(con, since_rowid):
+    """Новые ноды всех сессий с rowid > since_rowid — индексированный запрос.
 
-    Возвращает {"key", "ts"} или None. Ключ — request_id/message_id, нужен
-    для дедупликации: Devin перезаписывает ноды при компакции/гидратации,
-    но request_id при этом сохраняется.
+    Новые ноды всегда появляются в конце таблицы, поэтому вместо пер-сессионных
+    сканов (дорогих из-за отсутствия составного индекса) достаточно одного
+    глобального водмарка по rowid — в idle это ~0.5 мс.
     """
-    rows = con.execute(
-        "SELECT node_id, created_at, chat_message FROM message_nodes"
-        " WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
-        (session_id, SCAN_NODES),
+    return list(
+        con.execute(
+            "SELECT rowid, session_id, node_id, created_at, chat_message"
+            " FROM message_nodes WHERE rowid>? ORDER BY rowid DESC LIMIT 2000",
+            (since_rowid,),
+        )
     )
-    for nid, ts, raw in rows:
-        try:
-            cm = json.loads(raw)
-        except Exception:
-            continue
-        if cm.get("role") != "assistant":
-            continue
-        if cm.get("tool_calls"):
-            continue
-        content = (cm.get("content") or "").strip()
-        if len(content) < MIN_CONTENT_LEN:
-            continue
-        meta = cm.get("metadata") or {}
-        key = meta.get("request_id") or cm.get("message_id") or "node:{}".format(nid)
-        return {"key": key, "ts": ts}
-    return None
+
+
+def final_of(raw, nid, ts):
+    """Если нода — финальное assistant-сообщение, вернуть {"key", "ts"}, иначе None.
+
+    Финал — сообщение без tool_calls с непустым текстом. Ключ — request_id/
+    message_id: Devin перезаписывает ноды при компакции/гидратации, но ключ
+    при этом сохраняется, что даёт дедупликацию.
+    """
+    try:
+        cm = json.loads(raw)
+    except Exception:
+        return None
+    if cm.get("role") != "assistant":
+        return None
+    if cm.get("tool_calls"):
+        return None
+    content = (cm.get("content") or "").strip()
+    if len(content) < MIN_CONTENT_LEN:
+        return None
+    meta = cm.get("metadata") or {}
+    key = meta.get("request_id") or cm.get("message_id") or "node:{}".format(nid)
+    return {"key": key, "ts": ts}
 
 
 def cycle(cfg, state, quiet, lookback_h, seed):
@@ -78,46 +90,72 @@ def cycle(cfg, state, quiet, lookback_h, seed):
     if con is None:
         return
     try:
-        cutoff = time.time() - lookback_h * 3600
-        sessions = list(
-            con.execute(
-                "SELECT id, title, working_directory FROM sessions"
-                " WHERE hidden=0 AND last_activity_at>=?",
-                (cutoff,),
-            )
-        )
         now = time.time()
-        min_interval = int(cfg.get("min_interval_seconds", 0) or 0)
-        skip_prefixes = tuple(cfg.get("skip_title_prefixes") or ()) + notify.INTERNAL_TITLE_PREFIXES
+        cutoff = now - lookback_h * 3600
+        meta = {}
+        for sid, title, wdir, hidden in con.execute(
+            "SELECT id, title, working_directory, hidden FROM sessions"
+            " WHERE last_activity_at>=?",
+            (cutoff,),
+        ):
+            meta[sid] = (title, wdir, hidden)
 
-        for sid, title, wdir in sessions:
-            fin = newest_final(con, sid)
+        sess_state = state.setdefault("sessions", {})
+        gwm = int(state.get("gwm") or 0)
+
+        rows = scan_new_rows(con, gwm)
+        if rows:
+            state["gwm"] = max(r[0] for r in rows)
+
+        # новые финалы → в ожидание; у сессии актуальное только новейшее.
+        # rows отсортированы DESC — идём в обратном порядке, чтобы новейший
+        # финал сессии записывался последним и вытеснял более старые
+        for rowid, sid, nid, ts, raw in reversed(rows):
+            m = meta.get(sid)
+            if m is None or m[2]:  # нет метаданных или скрытая служебная — пропуск
+                continue
+            fin = final_of(raw, nid, ts)
             if not fin:
                 continue
-            entry = state.setdefault(sid, {"keys": []})
+            entry = sess_state.setdefault(sid, {"keys": [], "pending": None})
+            entry.setdefault("keys", [])
             if fin["key"] in entry["keys"]:
                 continue
             if seed:
-                # первый цикл после запуска: существующие финалы помечаем
+                # совсем первый запуск: существующие финалы помечаем
                 # уведомлёнными молча — иначе шквал уведомлений о прошлом
                 entry["keys"].append(fin["key"])
                 continue
-            if title and title.startswith(skip_prefixes):
-                entry["keys"].append(fin["key"])
+            entry["pending"] = fin
+
+        min_interval = int(cfg.get("min_interval_seconds", 0) or 0)
+        skip_prefixes = tuple(cfg.get("skip_title_prefixes") or ()) + notify.INTERNAL_TITLE_PREFIXES
+
+        for sid, entry in list(sess_state.items()):
+            pend = entry.get("pending")
+            if not pend:
                 continue
-            if now - fin["ts"] < quiet:
+            if now - pend["ts"] < quiet:
                 continue  # сообщение могло ещё дописываться — следующий цикл
+            m = meta.get(sid)
+            title, wdir = (m[0], m[1]) if m else (None, None)
+            if title and title.startswith(skip_prefixes):
+                entry["keys"].append(pend["key"])
+                entry["pending"] = None
+                continue
             if not notify.antispam_check(sid, min_interval):
                 # антиспам (или дедуп с хуком): ключ метим, чтобы не долбить
-                entry["keys"].append(fin["key"])
+                entry["keys"].append(pend["key"])
+                entry["pending"] = None
                 continue
             chat_name = title or sid[:12]
             text = notify.format_message(cfg, chat_name, wdir or "?")
             if notify.send_telegram(cfg, text):
                 notify.log("watch sent: чат {!r} проект {}".format(chat_name, wdir))
-                entry["keys"].append(fin["key"])
+                entry["keys"].append(pend["key"])
                 entry["keys"] = entry["keys"][-MAX_KEYS_PER_SESSION:]
-            # при ошибке сети ключ не метим — повторим на следующем цикле
+                entry["pending"] = None
+            # при ошибке сети pending остаётся — повторим на следующем цикле
     finally:
         con.close()
 
@@ -157,17 +195,19 @@ def main():
         return
     notify.log("watch: started")
     state = load_watch_state()
-    seeded = False
+    # seed нужен только при совсем свежем стейте (первый запуск вовсе):
+    # перезапуски с сохранённым водмарком догоняют пропущенное штатно
+    seed_pending = not state.get("gwm")
     while True:
         interval = 15
         try:
             cfg = notify.load_config()
-            interval = max(5, int(cfg.get("watch_interval_seconds", 15) or 15))
-            quiet = max(0, int(cfg.get("watch_quiet_seconds", 10) or 10))
+            interval = max(1, int(cfg.get("watch_interval_seconds", 3) or 3))
+            quiet = max(0, int(cfg.get("watch_quiet_seconds", 3) or 3))
             lookback_h = float(cfg.get("watch_lookback_hours", 24) or 24)
             if cfg.get("enabled", True) and cfg.get("watch_enabled", True):
-                cycle(cfg, state, quiet, lookback_h, seed=not seeded)
-                seeded = True
+                cycle(cfg, state, quiet, lookback_h, seed=seed_pending)
+                seed_pending = False
                 save_watch_state(state)
         except Exception as e:
             notify.log("watch cycle error: {}".format(e))

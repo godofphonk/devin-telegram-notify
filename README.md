@@ -7,7 +7,7 @@ Telegram notifications when [Devin](https://devin.ai) — the AI coding agent �
 Two complementary mechanisms:
 
 1. **Stop hook** — registered in the Devin user config, runs `python notify.py` at the end of every agent turn. Instant — but **Devin does not fire it for child sessions** (created via "New child session").
-2. **Watcher daemon** (`watch.py`) — polls Devin's `sessions.db` every ~15 seconds and detects finished turns directly in `message_nodes`: a turn is finished when the newest assistant message has no tool calls and non-empty text. This covers **child sessions**, which the hook never sees.
+2. **Watcher daemon** (`watch.py`) — polls Devin's `sessions.db` every ~3 seconds and detects finished turns directly in `message_nodes`: a turn is finished when the newest assistant message has no tool calls and non-empty text. This covers **child sessions**, which the hook never sees.
 
 Both paths share anti-spam state (`min_interval_seconds` per session), so a turn seen by both produces exactly one notification — the hook is simply faster. Hidden internal sessions (title generation, child-task summaries) are filtered out in both paths by the `hidden` flag.
 
@@ -91,8 +91,8 @@ Or just run it manually in the background: `pythonw watch.py`. Without the watch
 | `message_lang` | `"ru"` (default) or `"en"` — language of the notification text |
 | `skip_title_prefixes` | Optional list of chat-title prefixes to silence — internal Devin sessions are always skipped |
 | `watch_enabled` | `false` disables only the watcher daemon (the hook keeps working) |
-| `watch_interval_seconds` | Watcher poll interval, default `15` |
-| `watch_quiet_seconds` | Don't notify about messages younger than N seconds (streaming safety), default `10` |
+| `watch_interval_seconds` | Watcher poll interval, default `3` |
+| `watch_quiet_seconds` | Don't notify about messages younger than N seconds (streaming safety), default `3` |
 | `watch_lookback_hours` | Ignore sessions inactive for longer than this, default `24` |
 | `debug_payload` | `true` dumps the hook payload and env to `hook-debug.jsonl` (debugging) |
 
