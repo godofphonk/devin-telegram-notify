@@ -252,6 +252,50 @@ ANSWER_MODES = ("status_only", "preview", "full_text")
 DEFAULT_PREVIEW_CHARS = 400
 
 
+# --- Фильтр чатов ---
+#
+# Записи chat_filter_list совпадают с названием чата, полным путём проекта
+# или именем его папки (без учёта регистра). Режим blacklist (дефолт) —
+# молчат перечисленные; whitelist — звучат только перечисленные. Проект в
+# matching включён сознательно: дочерние сессии одного проекта имеют разные
+# названия, и глушить/разрешать целый проект часто удобнее, чем чаты поштучно.
+
+def chat_matches_filter(entry, chat_name, project_dir):
+    """True, если запись фильтра относится к этому чату/проекту."""
+    e = (entry or "").strip()
+    if not e:
+        return False
+    el = e.lower()
+    if el == (chat_name or "").strip().lower():
+        return True
+    proj = (project_dir or "").strip().rstrip("\\/")
+    if proj:
+        if os.path.normpath(el) == os.path.normpath(proj.lower()):
+            return True
+        if el == os.path.basename(proj).lower():
+            return True
+    return False
+
+
+def chat_listed(cfg, chat_name, project_dir):
+    """True, если чат/проект присутствует в списке фильтра."""
+    entries = cfg.get("chat_filter_list") or []
+    return any(chat_matches_filter(e, chat_name, project_dir) for e in entries)
+
+
+def chat_allowed(cfg, chat_name, project_dir):
+    """True, если уведомления от этого чата разрешены фильтром.
+
+    Пустой whitelist означает тишину вовсе — это логически consistentное
+    поведение, и панель настроек показывает эффективное состояние каждого
+    чата, так что ошибочное переключение видно сразу.
+    """
+    listed = chat_listed(cfg, chat_name, project_dir)
+    if cfg.get("chat_filter") == "whitelist":
+        return listed
+    return not listed  # blacklist — дефолт
+
+
 def get_answer_mode(cfg):
     """Режим доставки ответа: status_only | preview | full_text.
 
@@ -294,6 +338,17 @@ SETTINGS_STRINGS = {
         "menu_hint": "Кнопка ⚙️ закреплена под полем ввода — настройки всегда в одном тапе. Команда: /settings",
         "truncated": "\n\n…(обрезано: не влезло в сообщение)",
         "more": "\n…(+{} симв.)",
+        "chats_btn": "🔕 Чаты ›",
+        "cf_title": "🔕 Фильтр чатов",
+        "cf_bl": "чёрный список",
+        "cf_wl": "белый список",
+        "cf_desc_bl": "молчат чаты с 🔕, остальные приходят",
+        "cf_desc_wl": "звучат только чаты с ✅, остальные молчат",
+        "cf_mode_btn": "⇄ Режим: {}",
+        "cf_hint": "Тап по чату переключает. Запись фильтра совпадает с названием чата, путём проекта или именем его папки — проектные записи можно добавить в config.json.",
+        "cf_empty": "Известных чатов пока нет — они появятся здесь после работы сессий.",
+        "cf_inlist": "В списке фильтра: {}",
+        "back_btn": "‹ Назад",
     },
     "en": {
         "panel": "⚙️ Notification settings",
@@ -315,6 +370,17 @@ SETTINGS_STRINGS = {
         "menu_hint": "The ⚙️ button is pinned below the input field — settings are always one tap away. Command: /settings",
         "truncated": "\n\n…(truncated: didn't fit in the message)",
         "more": "\n…(+{} chars)",
+        "chats_btn": "🔕 Chats ›",
+        "cf_title": "🔕 Chat filter",
+        "cf_bl": "blacklist",
+        "cf_wl": "whitelist",
+        "cf_desc_bl": "chats with 🔕 are muted, the rest come through",
+        "cf_desc_wl": "only chats with ✅ come through, the rest are muted",
+        "cf_mode_btn": "⇄ Mode: {}",
+        "cf_hint": "Tap a chat to toggle. A filter entry matches the chat title, the project path or its folder name — project entries can be added in config.json.",
+        "cf_empty": "No known chats yet — they will appear here after sessions run.",
+        "cf_inlist": "In filter list: {}",
+        "back_btn": "‹ Back",
     },
 }
 
@@ -345,7 +411,51 @@ def settings_keyboard(cfg):
             {"text": tr(cfg, "redact_on") if red else tr(cfg, "redact_off"),
              "callback_data": "toggle_redact"},
         ],
+        [
+            {"text": tr(cfg, "chats_btn"), "callback_data": "chats_panel"},
+        ],
     ]}
+
+
+MAX_CHATS_PANEL_ROWS = 10
+
+
+def chats_panel_text(cfg, chats):
+    """Текст панели фильтра чатов. chats — список {"title", "project"}."""
+    wl = cfg.get("chat_filter") == "whitelist"
+    mode = tr(cfg, "cf_wl") if wl else tr(cfg, "cf_bl")
+    desc = tr(cfg, "cf_desc_wl") if wl else tr(cfg, "cf_desc_bl")
+    n = len(cfg.get("chat_filter_list") or [])
+    parts = [
+        tr(cfg, "cf_title"),
+        "",
+        "⇄ {} — {}".format(mode, desc),
+        tr(cfg, "cf_inlist").format(n),
+        "",
+    ]
+    if not chats:
+        parts.append(tr(cfg, "cf_empty"))
+        parts.append("")
+    parts.append(tr(cfg, "cf_hint"))
+    return "\n".join(parts)
+
+
+def chats_keyboard(cfg, chats):
+    """Inline-клавиатура фильтра: режим, по кнопке на чат (✅/🔕 — эффективное
+    состояние), назад. Иконка показывает, приходят ли уведомления СЕЙЧАС —
+    независимо от механики режима."""
+    wl = cfg.get("chat_filter") == "whitelist"
+    mode = tr(cfg, "cf_wl") if wl else tr(cfg, "cf_bl")
+    rows = [[{"text": tr(cfg, "cf_mode_btn").format(mode), "callback_data": "cf_mode"}]]
+    for i, ch in enumerate(chats[:MAX_CHATS_PANEL_ROWS]):
+        on = chat_allowed(cfg, ch.get("title"), ch.get("project"))
+        title = (ch.get("title") or "?")[:30]
+        rows.append([{
+            "text": "{} {}".format("✅" if on else "🔕", title),
+            "callback_data": "cf_tog:{}".format(i),
+        }])
+    rows.append([{"text": tr(cfg, "back_btn"), "callback_data": "back_settings"}])
+    return {"inline_keyboard": rows}
 
 
 def settings_panel_text(cfg):
@@ -601,12 +711,17 @@ def main():
         log("skip internal session: {!r} проект {}".format(title[:60], project_dir))
         return
 
+    chat_name = title or slug or (session_id[:12] if session_id else "?")
+
+    # Фильтр чатов: заглушённые не шлём и не расходуем окно антиспама
+    if not chat_allowed(cfg, chat_name, project_dir):
+        log("skip filtered chat: {!r} проект {}".format(chat_name, project_dir))
+        return
+
     # Антиспам: не чаще, чем раз в min_interval_seconds на одну сессию (0 = выключено)
     min_interval = int(cfg.get("min_interval_seconds", 0) or 0)
     if not antispam_check(session_id, min_interval):
         return
-
-    chat_name = title or slug or (session_id[:12] if session_id else "?")
 
     if send_notification(cfg, chat_name, project_dir, payload.get("last_assistant_message")):
         log("sent: чат {!r} проект {}".format(chat_name, project_dir))

@@ -22,6 +22,7 @@ WATCH_STATE_PATH = os.path.join(notify.DATA_DIR, ".watch-state.json")
 MIN_CONTENT_LEN = 10   # короткие/пустые assistant-ноды — артефакты стриминга
 MAX_KEYS_PER_SESSION = 50
 MAX_SESSIONS_IN_STATE = 100
+MAX_KNOWN_CHATS = 25   # реестр чатов для панели фильтра, самые свежие
 
 
 def load_watch_state():
@@ -103,6 +104,18 @@ def cycle(cfg, state, quiet, lookback_h, seed):
         sess_state = state.setdefault("sessions", {})
         gwm = int(state.get("gwm") or 0)
 
+        # реестр известных чатов — из него строится панель фильтра; пишется
+        # независимо от финалов, чтобы чат можно было заглушить превентивно
+        skip_prefixes0 = tuple(cfg.get("skip_title_prefixes") or ()) + notify.INTERNAL_TITLE_PREFIXES
+        known = state.setdefault("known_chats", {})
+        for sid, (title, wdir, hidden) in meta.items():
+            if hidden or not title or title.startswith(skip_prefixes0):
+                continue
+            known[title] = {"title": title, "project": wdir or "", "last": now}
+        if len(known) > MAX_KNOWN_CHATS:
+            ordered = sorted(known.values(), key=lambda c: -(c.get("last") or 0))
+            state["known_chats"] = {c["title"]: c for c in ordered[:MAX_KNOWN_CHATS]}
+
         rows = scan_new_rows(con, gwm)
         if rows:
             state["gwm"] = max(r[0] for r in rows)
@@ -143,12 +156,19 @@ def cycle(cfg, state, quiet, lookback_h, seed):
                 entry["keys"].append(pend["key"])
                 entry["pending"] = None
                 continue
+            chat_name = title or sid[:12]
+            if not notify.chat_allowed(cfg, chat_name, wdir):
+                # фильтр: ключ метим обработанным — молча пропускаем и не
+                # всплываем при снятии фильтра; антиспам не расходуется
+                notify.log("watch skip filtered chat: {!r}".format(chat_name))
+                entry["keys"].append(pend["key"])
+                entry["pending"] = None
+                continue
             if not notify.antispam_check(sid, min_interval):
                 # антиспам (или дедуп с хуком): ключ метим, чтобы не долбить
                 entry["keys"].append(pend["key"])
                 entry["pending"] = None
                 continue
-            chat_name = title or sid[:12]
             if notify.send_notification(cfg, chat_name, wdir or "?", pend.get("text")):
                 notify.log("watch sent: чат {!r} проект {}".format(chat_name, wdir))
                 entry["keys"].append(pend["key"])
@@ -205,7 +225,41 @@ def send_settings_panel(cfg):
     })
 
 
-def handle_update(cfg, upd):
+def known_chats_sorted(state):
+    """Известные чаты, свежие первыми — порядок тот же, что при рендере
+    клавиатуры, поэтому индекс в cf_tog:<n> указывает на нужный чат."""
+    known = state.get("known_chats") or {}
+    return sorted(known.values(), key=lambda c: -(c.get("last") or 0))
+
+
+def edit_message(cfg, chat, message_id, text, markup):
+    notify.api_call(cfg, "editMessageText", {
+        "chat_id": chat,
+        "message_id": message_id,
+        "text": text,
+        "reply_markup": markup,
+    })
+
+
+def edit_chats_panel(cfg, chat, message_id, state):
+    chats = known_chats_sorted(state)
+    edit_message(cfg, chat, message_id,
+                 notify.chats_panel_text(cfg, chats), notify.chats_keyboard(cfg, chats))
+
+
+def toggle_chat_in_filter(cur, ch):
+    """Переключает чат в списке фильтра: совпадающие записи удаляются,
+    иначе добавляется название. Возвращает новый список."""
+    title, project = ch.get("title"), ch.get("project")
+    entries = list(cur.get("chat_filter_list") or [])
+    if any(notify.chat_matches_filter(e, title, project) for e in entries):
+        entries = [e for e in entries if not notify.chat_matches_filter(e, title, project)]
+    else:
+        entries.append(title)
+    return entries
+
+
+def handle_update(cfg, upd, state):
     """Разбор одного update: команды и нажатия inline-кнопок настроек."""
     my_chat = str(cfg.get("chat_id", ""))
 
@@ -225,6 +279,31 @@ def handle_update(cfg, upd):
             cur = notify.load_config()  # свежий конфиг — cfg мог устареть за long-poll
         except Exception:
             return
+        mid = msg.get("message_id")
+
+        if data == "chats_panel":
+            edit_chats_panel(cur, chat, mid, state)
+            return
+        if data == "back_settings":
+            edit_message(cur, chat, mid,
+                         notify.settings_panel_text(cur), notify.settings_keyboard(cur))
+            return
+        if data == "cf_mode":
+            new_mode = "blacklist" if cur.get("chat_filter") == "whitelist" else "whitelist"
+            notify.save_config_keys({"chat_filter": new_mode})
+            edit_chats_panel(notify.load_config(), chat, mid, state)
+            return
+        if data.startswith("cf_tog:"):
+            try:
+                idx = int(data.split(":", 1)[1])
+            except ValueError:
+                return
+            chats = known_chats_sorted(state)
+            if 0 <= idx < min(len(chats), notify.MAX_CHATS_PANEL_ROWS):
+                notify.save_config_keys({"chat_filter_list": toggle_chat_in_filter(cur, chats[idx])})
+                edit_chats_panel(notify.load_config(), chat, mid, state)
+            return
+
         keymap = {
             "mode_status": ("answer_mode", "status_only"),
             "mode_preview": ("answer_mode", "preview"),
@@ -243,12 +322,8 @@ def handle_update(cfg, upd):
             new_cfg = notify.load_config()  # перечитываем — панель показывает новое состояние
         except Exception:
             return
-        notify.api_call(new_cfg, "editMessageText", {
-            "chat_id": chat,
-            "message_id": msg.get("message_id"),
-            "text": notify.settings_panel_text(new_cfg),
-            "reply_markup": notify.settings_keyboard(new_cfg),
-        })
+        edit_message(new_cfg, chat, mid,
+                     notify.settings_panel_text(new_cfg), notify.settings_keyboard(new_cfg))
         return
 
     msg = upd.get("message") or {}
@@ -313,7 +388,7 @@ def tg_listener(state):
             for upd in resp.get("result") or []:
                 state["tg_offset"] = upd["update_id"] + 1
                 try:
-                    handle_update(cfg, upd)
+                    handle_update(cfg, upd, state)
                 except Exception as e:
                     notify.log("tg update error: {}".format(e))
         except Exception as e:

@@ -8,6 +8,8 @@
   "preview_chars": 400,
   "answer_format": "file",
   "redact_secrets": true,
+  "chat_filter": "blacklist",
+  "chat_filter_list": [],
   "watch_enabled": true,
   "watch_interval_seconds": 3,
   "watch_quiet_seconds": 3,

@@ -115,6 +115,8 @@ Time: 2026-12-12 19:48:00
 | `preview_chars` | Preview length for `preview` mode, default `400` |
 | `answer_format` | `"file"` (default) — full answer as a `.txt` document; `"text"` — inline in the message (trimmed to Telegram's 4096-char limit). Applies to `full_text` mode |
 | `redact_secrets` | Mask tokens/keys (Telegram, GitHub, OpenAI, AWS, JWT, private keys, `password=...` assignments) in the answer before sending, default `true` |
+| `chat_filter` | `"blacklist"` (default) — listed chats are muted, the rest come through; `"whitelist"` — only listed chats come through, everything else is silent (note: an empty whitelist silences everything) |
+| `chat_filter_list` | List of filter entries. An entry matches the **chat title**, the **full project path**, or the **project folder name** (case-insensitive) — project entries are handy because child sessions of one project each get their own title. Usually managed from the Telegram panel (chat titles only); edit manually for project entries |
 | `skip_title_prefixes` | Optional list of chat-title prefixes to silence — internal Devin sessions are always skipped |
 | `watch_enabled` | `false` disables only the watcher daemon (the hook keeps working) |
 | `watch_interval_seconds` | Watcher poll interval, default `3` |
@@ -129,6 +131,7 @@ A persistent **⚙️ Settings** reply-keyboard button is pinned below the chat 
 - **Answer mode** — `status` / `preview` / `full` (how much of the agent's answer to deliver)
 - **Format** — `.txt file` or `in the message` (for full answers)
 - **Secret redaction** — mask common token/key patterns before sending (default: on)
+- **🔕 Chats** — per-chat filter: a sub-panel lists recent chats with ✅/🔕 toggles (the icon shows whether notifications from that chat currently come through — tap to flip). The mode button switches between **blacklist** (muted are marked) and **whitelist** (only marked ones sound). Filtering applies to both notification paths — the Stop hook and the watcher; muted completions are silently dropped and won't fire retroactively when you unmute. The watcher learns chats as sessions run — up to 25 most recent are shown.
 
 Taps are applied instantly and persisted to `config.json`. The panel is served by the watcher daemon (`watch.py`), so it requires the watcher to be running; notifications themselves keep working either way. Only the configured `chat_id` can operate the panel — button taps and commands from anyone else are ignored.
 
