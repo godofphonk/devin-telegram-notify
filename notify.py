@@ -655,7 +655,14 @@ def session_is_hidden(session_id, cfg):
 
 
 def main():
-    raw = sys.stdin.read()
+    # stdin читаем как байты и декодируем UTF-8 явно: JSON payload по
+    # спецификации UTF-8, но sys.stdin на Windows в контексте хука открывается
+    # в cp1251 (локаль системы) — русский текст превращался в мусор вида
+    # «Р“РѕС‚РѕРІРѕ» ещё до парсинга. ASCII при этом выживал и маскировал баг.
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+    except Exception:
+        raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except Exception:
