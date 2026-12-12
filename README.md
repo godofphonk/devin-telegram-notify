@@ -11,6 +11,8 @@ Two complementary mechanisms:
 
 Both paths share anti-spam state (`min_interval_seconds` per session), so a turn seen by both produces exactly one notification — the hook is simply faster. Hidden internal sessions (title generation, child-task summaries) are filtered out in both paths by the `hidden` flag.
 
+The agent's answer text can be delivered with the notification in three modes: `status_only` (nothing), `preview` (first ~400 chars inline, the default) or `full_text` (as a `.txt` file or inline) — see *Settings panel* below. The default is deliberately not the full text: answers may contain code, paths and occasionally secrets, and Telegram chats are not end-to-end encrypted. Independently of the mode, a redaction pass masks common token/key patterns before sending. The hook takes the answer text from the payload's `last_assistant_message` field; the watcher reads it from the final node.
+
 Details: `notify.py` reads the hook payload from stdin and sends a message via the Telegram Bot API. The chat title is looked up in the Devin Desktop `sessions.db` (read-only): among sessions with the same working directory, the freshest one by `last_activity_at` is picked — almost always the session whose turn just ended. The watcher knows the exact session row, so its titles are always correct. Settings live in `config.json` next to the scripts.
 
 ## Files
@@ -89,12 +91,26 @@ Or just run it manually in the background: `pythonw watch.py`. Without the watch
 | `min_interval_seconds` | Anti-spam: at most one notification per N seconds **per session**. `0` — always send |
 | `sessions_db` | Optional: path to `sessions.db` (absolute, or relative to the script folder) — set this if chat titles show up as session ids (non-Windows installs) |
 | `message_lang` | `"ru"` (default) or `"en"` — language of the notification text |
+| `answer_mode` | `"status_only"` — completion fact only; `"preview"` (default) — first N chars inline; `"full_text"` — whole answer. Switchable in the Telegram settings panel |
+| `preview_chars` | Preview length for `preview` mode, default `400` |
+| `answer_format` | `"file"` (default) — full answer as a `.txt` document; `"text"` — inline in the message (trimmed to Telegram's 4096-char limit). Applies to `full_text` mode |
+| `redact_secrets` | Mask tokens/keys (Telegram, GitHub, OpenAI, AWS, JWT, private keys, `password=...` assignments) in the answer before sending, default `true` |
 | `skip_title_prefixes` | Optional list of chat-title prefixes to silence — internal Devin sessions are always skipped |
 | `watch_enabled` | `false` disables only the watcher daemon (the hook keeps working) |
 | `watch_interval_seconds` | Watcher poll interval, default `3` |
 | `watch_quiet_seconds` | Don't notify about messages younger than N seconds (streaming safety), default `3` |
 | `watch_lookback_hours` | Ignore sessions inactive for longer than this, default `24` |
 | `debug_payload` | `true` dumps the hook payload and env to `hook-debug.jsonl` (debugging) |
+
+## Settings panel in Telegram
+
+A persistent **⚙️ Settings** reply-keyboard button is pinned below the chat input field, and the bot also answers `/settings` — both open an inline settings panel:
+
+- **Answer mode** — `status` / `preview` / `full` (how much of the agent's answer to deliver)
+- **Format** — `.txt file` or `in the message` (for full answers)
+- **Secret redaction** — mask common token/key patterns before sending (default: on)
+
+Taps are applied instantly and persisted to `config.json`. The panel is served by the watcher daemon (`watch.py`), so it requires the watcher to be running; notifications themselves keep working either way. Only the configured `chat_id` can operate the panel — button taps and commands from anyone else are ignored.
 
 ## Disabling
 
@@ -112,7 +128,8 @@ Or just run it manually in the background: `pythonw watch.py`. Without the watch
 ## Security
 
 - Notifications go strictly to one hardcoded `chat_id` — use your personal user id (from @userinfobot), not a group or channel: everyone in that chat would see your session titles and project paths. Nobody else receives anything.
-- The bot is not a server: incoming messages from anyone just sit unread in Telegram's queue — they affect nothing and trigger nothing. There is no way to meaningfully "talk" to the bot — it only sends.
+- The answer text is the most sensitive part: it can embed proprietary code, logs, internal paths and occasionally secrets. Telegram chats are not end-to-end encrypted — that's why the default mode is a short `preview`, not the full text, and why `redact_secrets` is on by default. Treat `full_text` as a personal-use mode.
+- The bot is not a server: it only polls Telegram's `getUpdates` for the settings panel. Commands and button taps are honored **only from the configured `chat_id`** — anything from anyone else is ignored, so nobody else can change your settings or trigger actions.
 - The only secret is the token in `config.json`: whoever has it can post as the bot. `config.json` is excluded from git via `.gitignore` — never publish or commit it.
 - If the token leaks — revoke it via @BotFather (`/revoke`) and put the new one in `config.json`.
 
