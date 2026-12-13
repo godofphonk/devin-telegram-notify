@@ -123,6 +123,7 @@ Time: 2026-12-12 19:48:00
 | `watch_quiet_seconds` | Don't notify about messages younger than N seconds (streaming safety), default `3` |
 | `watch_lookback_hours` | Ignore sessions inactive for longer than this, default `24` |
 | `debug_payload` | `true` dumps the hook payload and env to `hook-debug.jsonl` (debugging) |
+| `api_base` | Advanced: custom Bot API endpoint for a self-hosted `telegram-bot-api` server. Can also be set via the `TELEGRAM_API_BASE` env var without touching the config |
 
 ## Settings panel in Telegram
 
@@ -139,6 +140,17 @@ Taps are applied instantly and persisted to `config.json`. The panel is served b
 
 - Temporarily: set `"enabled": false` in `config.json`.
 - Permanently: remove the `Stop` block from the `hooks` key in your Devin config.
+
+## Testing
+
+The `tests/` directory contains a black-box end-to-end suite that needs no real Telegram and no real Devin:
+
+```bash
+python tests/run_e2e.py      # Windows scenarios, ~4 min
+python tests/run_posix.py    # install/uninstall/hook chain in a clean Linux container (needs Docker)
+```
+
+It simulates a clean machine by redirecting `APPDATA`/`HOME` into a temp directory, fabricates a `sessions.db` using the real Devin Desktop schema, and replaces Telegram with a mock Bot API server (`tests/mock_telegram.py`) that records every call and can script `getUpdates` — so even settings-panel button taps are exercised for real. Coverage: fresh install (`install.py` + wizard, both chat_id paths), hook and watcher paths (cyrillic, compaction summaries, dedupe, hidden sessions, quiet mode), the chat filter in both modes, the settings panel end-to-end, answer-mode matrix, secret redaction, install/uninstall round-trips, legacy migration, and Telegram API outage resilience. The suite stops the live watcher for the duration of the run (the singleton mutex is global) and restarts it afterwards.
 
 ## Troubleshooting
 

@@ -41,8 +41,12 @@ def save_watch_state(state):
         ss = state.get("sessions")
         if ss and len(ss) > MAX_SESSIONS_IN_STATE:
             state["sessions"] = dict(list(ss.items())[-MAX_SESSIONS_IN_STATE:])
-        with open(WATCH_STATE_PATH, "w", encoding="utf-8") as f:
+        # tmp+replace — иначе убитый посреди записи процесс оставлял битый
+        # json, и водмарк/offset терялись (шквал повторных уведомлений)
+        tmp = WATCH_STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f)
+        os.replace(tmp, WATCH_STATE_PATH)
     except Exception as e:
         notify.log("watch state save error: {}".format(e))
 
@@ -57,7 +61,7 @@ def scan_new_rows(con, since_rowid):
     return list(
         con.execute(
             "SELECT rowid, session_id, node_id, created_at, chat_message"
-            " FROM message_nodes WHERE rowid>? ORDER BY rowid DESC LIMIT 2000",
+            " FROM message_nodes WHERE rowid>? ORDER BY rowid ASC LIMIT 2000",
             (since_rowid,),
         )
     )
@@ -81,6 +85,8 @@ def final_of(raw, nid, ts):
     content = (cm.get("content") or "").strip()
     if len(content) < MIN_CONTENT_LEN:
         return None
+    if notify.is_compaction_summary(content):
+        return None  # инъекция компактизации — агент продолжает работать
     meta = cm.get("metadata") or {}
     key = meta.get("request_id") or cm.get("message_id") or "node:{}".format(nid)
     return {"key": key, "ts": ts, "text": content}
@@ -121,9 +127,9 @@ def cycle(cfg, state, quiet, lookback_h, seed):
             state["gwm"] = max(r[0] for r in rows)
 
         # новые финалы → в ожидание; у сессии актуальное только новейшее.
-        # rows отсортированы DESC — идём в обратном порядке, чтобы новейший
-        # финал сессии записывался последним и вытеснял более старые
-        for rowid, sid, nid, ts, raw in reversed(rows):
+        # rows отсортированы ASC — более поздний финал той же сессии идёт
+        # позже и вытесняет предыдущий в pending
+        for rowid, sid, nid, ts, raw in rows:
             m = meta.get(sid)
             if m is None or m[2]:  # нет метаданных или скрытая служебная — пропуск
                 continue
@@ -170,6 +176,7 @@ def cycle(cfg, state, quiet, lookback_h, seed):
                 entry["pending"] = None
                 continue
             if notify.send_notification(cfg, chat_name, wdir or "?", pend.get("text")):
+                notify.antispam_mark(sid)
                 notify.log("watch sent: чат {!r} проект {}".format(chat_name, wdir))
                 entry["keys"].append(pend["key"])
                 entry["keys"] = entry["keys"][-MAX_KEYS_PER_SESSION:]
@@ -233,18 +240,30 @@ def known_chats_sorted(state):
 
 
 def edit_message(cfg, chat, message_id, text, markup):
-    notify.api_call(cfg, "editMessageText", {
+    """Правит сообщение панели. False — если сообщение недоступно для правки
+    (удалено пользователем и т.п.): вызывающий в этом случае шлёт панель заново.
+    Сетевые сбои и «not modified» считаются не требующими пересылки."""
+    resp = notify.api_call(cfg, "editMessageText", {
         "chat_id": chat,
         "message_id": message_id,
         "text": text,
         "reply_markup": markup,
     })
+    if resp is None or resp.get("ok"):
+        return True
+    desc = resp.get("description") or ""
+    if "not modified" in desc:
+        return True
+    if "message to edit not found" in desc or "message can't be edited" in desc:
+        notify.log("panel edit: {} — пересылаю заново".format(desc))
+        return False
+    return True
 
 
 def edit_chats_panel(cfg, chat, message_id, state):
     chats = known_chats_sorted(state)
-    edit_message(cfg, chat, message_id,
-                 notify.chats_panel_text(cfg, chats), notify.chats_keyboard(cfg, chats))
+    return edit_message(cfg, chat, message_id,
+                        notify.chats_panel_text(cfg, chats), notify.chats_keyboard(cfg, chats))
 
 
 def toggle_chat_in_filter(cur, ch):
@@ -267,41 +286,88 @@ def handle_update(cfg, upd, state):
     if cq:
         msg = cq.get("message") or {}
         chat = str((msg.get("chat") or {}).get("id", ""))
-        # всегда отвечаем на callback — иначе у пользователя висит спиннер
-        notify.api_call(cfg, "answerCallbackQuery", {"callback_query_id": cq.get("id")})
+        notify.log("cb recv: data={!r} chat={!r} mid={}".format(
+            cq.get("data"), chat, msg.get("message_id")))
+
+        def answer(text=""):
+            # text — уведомление вверху экрана: единственный канал мгновенного
+            # фидбека о тапе (документация требует отвечать всегда, иначе висит
+            # спиннер). Без текста пользователь не отличал успех от поломки.
+            notify.api_call(cfg, "answerCallbackQuery", {
+                "callback_query_id": cq.get("id"),
+                "text": text[:200],
+            })
+
         if not my_chat or chat != my_chat:
+            notify.log("cb DROP: chat mismatch")
+            answer()
             return
         data = cq.get("data") or ""
         if data == "open_settings":
+            answer()
             send_settings_panel(cfg)
             return
         try:
             cur = notify.load_config()  # свежий конфиг — cfg мог устареть за long-poll
         except Exception:
-            return
+            cur = cfg
         mid = msg.get("message_id")
 
+        if data == "sub_mode":
+            answer()
+            if not edit_message(cur, chat, mid,
+                                notify.mode_panel_text(cur), notify.mode_keyboard(cur)):
+                send_settings_panel(cur)
+            return
+        if data == "sub_fmt":
+            answer()
+            if not edit_message(cur, chat, mid,
+                                notify.fmt_panel_text(cur), notify.fmt_keyboard(cur)):
+                send_settings_panel(cur)
+            return
         if data == "chats_panel":
-            edit_chats_panel(cur, chat, mid, state)
+            answer()
+            if not edit_chats_panel(cur, chat, mid, state):
+                send_settings_panel(cur)
             return
         if data == "back_settings":
-            edit_message(cur, chat, mid,
-                         notify.settings_panel_text(cur), notify.settings_keyboard(cur))
+            answer()
+            if not edit_message(cur, chat, mid,
+                                notify.settings_panel_text(cur), notify.settings_keyboard(cur)):
+                send_settings_panel(cur)
             return
         if data == "cf_mode":
             new_mode = "blacklist" if cur.get("chat_filter") == "whitelist" else "whitelist"
             notify.save_config_keys({"chat_filter": new_mode})
-            edit_chats_panel(notify.load_config(), chat, mid, state)
+            new_cfg = notify.load_config()
+            answer(notify.tr(new_cfg, "fb_cf_mode").format(
+                notify.tr(new_cfg, "cf_wl") if new_mode == "whitelist" else notify.tr(new_cfg, "cf_bl")))
+            if not edit_chats_panel(new_cfg, chat, mid, state):
+                send_settings_panel(new_cfg)
             return
         if data.startswith("cf_tog:"):
-            try:
-                idx = int(data.split(":", 1)[1])
-            except ValueError:
-                return
+            want = data.split(":", 1)[1]
             chats = known_chats_sorted(state)
-            if 0 <= idx < min(len(chats), notify.MAX_CHATS_PANEL_ROWS):
-                notify.save_config_keys({"chat_filter_list": toggle_chat_in_filter(cur, chats[idx])})
-                edit_chats_panel(notify.load_config(), chat, mid, state)
+            hit = next(
+                (c for c in chats[:notify.MAX_CHATS_PANEL_ROWS]
+                 if notify.chat_cb_id(c.get("title")) == want),
+                None,
+            )
+            # совместимость со старыми панелями: числовой индекс
+            if hit is None and want.isdigit():
+                idx = int(want)
+                if 0 <= idx < min(len(chats), notify.MAX_CHATS_PANEL_ROWS):
+                    hit = chats[idx]
+            if hit is not None:
+                notify.save_config_keys({"chat_filter_list": toggle_chat_in_filter(cur, hit)})
+                new_cfg = notify.load_config()
+                now_on = notify.chat_allowed(new_cfg, hit.get("title"), hit.get("project"))
+                fb = notify.tr(new_cfg, "fb_cf_sound" if now_on else "fb_cf_mute")
+                answer(fb.format((hit.get("title") or "?")[:60]))
+                if not edit_chats_panel(new_cfg, chat, mid, state):
+                    send_settings_panel(new_cfg)
+            else:
+                answer()
             return
 
         keymap = {
@@ -311,27 +377,52 @@ def handle_update(cfg, upd, state):
             "fmt_file": ("answer_format", "file"),
             "fmt_text": ("answer_format", "text"),
         }
+        already = False
         if data in keymap:
             k, v = keymap[data]
-            notify.save_config_keys({k: v})
+            # сравниваем с эффективным значением: ключ может отсутствовать,
+            # а дефолты — answer_mode=preview, answer_format=file
+            cur_v = notify.get_answer_mode(cur) if k == 'answer_mode' else cur.get(k, 'file')
+            already = cur_v == v
+            if not already:
+                notify.log("cb save: {}={}".format(k, v))
+                notify.save_config_keys({k: v})
         elif data == "toggle_redact":
             notify.save_config_keys({"redact_secrets": not cur.get("redact_secrets", True)})
         else:
+            answer()
             return
         try:
             new_cfg = notify.load_config()  # перечитываем — панель показывает новое состояние
         except Exception:
             return
-        edit_message(new_cfg, chat, mid,
-                     notify.settings_panel_text(new_cfg), notify.settings_keyboard(new_cfg))
+        answer(notify.tr(new_cfg, "fb_already" if already else "fb_saved"))
+        # перерендер в контексте: режим/формат — своё подменю (тап мог прийти
+        # и со старой панели — тогда она превращается в подменю, это нормально),
+        # redact — главная панель
+        if data.startswith("mode_"):
+            if not edit_message(new_cfg, chat, mid,
+                                notify.mode_panel_text(new_cfg), notify.mode_keyboard(new_cfg)):
+                send_settings_panel(new_cfg)
+        elif data.startswith("fmt_"):
+            if not edit_message(new_cfg, chat, mid,
+                                notify.fmt_panel_text(new_cfg), notify.fmt_keyboard(new_cfg)):
+                send_settings_panel(new_cfg)
+        else:
+            if not edit_message(new_cfg, chat, mid,
+                                notify.settings_panel_text(new_cfg), notify.settings_keyboard(new_cfg)):
+                send_settings_panel(new_cfg)
         return
 
     msg = upd.get("message") or {}
     chat = str((msg.get("chat") or {}).get("id", ""))
     if my_chat and chat == my_chat:
         raw = (msg.get("text") or "").strip()
-        btn_labels = {notify.SETTINGS_STRINGS[l]["settings_btn"] for l in notify.SETTINGS_STRINGS}
-        if raw.lower().startswith(("/settings", "/start")) or raw in btn_labels:
+        # вариационные селекторы эмодзи (U+FE0F) клиенты могут нормализовать —
+        # сравниваем без них, иначе тап по ⚙️ у части пользователей молчал бы
+        norm = lambda s: (s or "").replace("️", "")
+        btn_labels = {norm(notify.SETTINGS_STRINGS[l]["settings_btn"]) for l in notify.SETTINGS_STRINGS}
+        if raw.lower().startswith(("/settings", "/start")) or norm(raw) in btn_labels:
             send_settings_panel(cfg)
 
 
@@ -407,7 +498,17 @@ def main():
     seed_pending = not state.get("gwm")
 
     import threading
-    t = threading.Thread(target=tg_listener, args=(state,), daemon=True)
+
+    def listener_supervisor():
+        while True:
+            try:
+                tg_listener(state)
+            except Exception as e:
+                notify.log("tg listener crash — перезапуск: {}".format(e))
+            notify.log("tg listener неожиданно завершился — перезапуск")
+            time.sleep(5)
+
+    t = threading.Thread(target=listener_supervisor, daemon=True)
     t.start()
 
     while True:

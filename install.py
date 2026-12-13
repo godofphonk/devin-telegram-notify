@@ -24,8 +24,11 @@ import notify  # noqa: E402 — импорт сам выполняет мигр�
 import ensure_watcher  # noqa: E402
 
 SCRIPTS = {
-    "Stop": ("notify.py", 15),
-    "SessionStart": ("ensure_watcher.py", 5),
+    # Stop=60: в режиме ответа файлом хук делает до двух вызовов Telegram
+    # (сообщение + документ, внутренние таймауты 15+30) — на медленной сети
+    # 15 секунд не хватало, и Devin убивал хук посреди отправки уведомления
+    "Stop": ("notify.py", 60),
+    "SessionStart": ("ensure_watcher.py", 10),
 }
 
 
@@ -68,11 +71,20 @@ def merge_hooks(cfg):
         # дедупликация по абсолютному пути скрипта (совпадение по голому имени
         # файла нельзя использовать — чужой notify.py помешал бы установке)
         script_abs = os.path.join(BASE_DIR, script).replace("\\", "/").lower()
-        present = any(
-            script_abs in (h.get("command") or "").replace("\\", "/").lower()
-            for entry in entries
-            for h in entry.get("hooks", [])
-        )
+        present = False
+        for entry in entries:
+            for h in entry.get("hooks", []):
+                if script_abs not in (h.get("command") or "").replace("\\", "/").lower():
+                    continue
+                present = True
+                # после апгрейда команда или timeout могли устареть — обновляем,
+                # иначе старые установки навсегда остаются на первых версиях
+                if h.get("command") != cmd or h.get("timeout") != timeout:
+                    h["command"] = cmd
+                    h["timeout"] = timeout
+                    tag = "{} -> {} (refresh)".format(event, script)
+                    if tag not in changes:
+                        changes.append(tag)
         if not present:
             entries.append({"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]})
             changes.append("{} -> {}".format(event, script))
@@ -125,6 +137,7 @@ def main():
 
 
 if __name__ == "__main__":
+    notify.setup_console()
     try:
         sys.exit(main() or 0)
     except Exception as e:

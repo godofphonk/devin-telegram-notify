@@ -140,6 +140,7 @@ def main():
 
 
 if __name__ == "__main__":
+    notify.setup_console()
     try:
         sys.exit(main() or 0)
     except Exception as e:

@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import urllib.parse
+import urllib.error
 import urllib.request
 from datetime import datetime
 
@@ -72,6 +73,20 @@ migrate_legacy_data()
 INTERNAL_TITLE_PREFIXES = ("Output a summary",)
 
 
+def setup_console():
+    """Консоль не должна падать на символах вне системной локали.
+
+    На Windows stdout в cmd/powershell — cp1251/cp866, и print любого эмодзи
+    (⚙️ и т.п.) роняет скрипт с 'charmap' codec can't encode на ровном месте.
+    replace подставляет «?» вместо падения — текст остаётся читабельным.
+    Вызывать в entry-точках CLI-скриптов."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def log(msg):
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -105,24 +120,38 @@ def load_config():
             return json.load(f)
     except FileNotFoundError:
         return {}
+    except Exception as e:
+        # битый json (ручная правка с опечаткой) не должен ронять весь конвейер —
+        # деградируем в пустой конфиг: уведомления молчат, но процессы живы,
+        # а после исправления файла всё поднимется само без рестарта
+        log("config.json не читается ({}), работаю с пустым конфигом".format(e))
+        return {}
 
 
 def antispam_check(session_id, min_interval):
-    """True, если слать можно (и фиксирует отправку в .last-notify.json).
-    Без session_id или при min_interval=0 — всегда True."""
+    """True, если слать можно. НИЧЕГО не фиксирует — фиксация только после
+    успешной отправки через antispam_mark. Раньше метка ставилась до отправки,
+    и любой сетевой сбой при min_interval>0 терял уведомление навсегда:
+    повторный цикл упирался в собственную свежую метку."""
     if min_interval <= 0 or not session_id:
         return True
     now = datetime.now().timestamp()
     state = load_state()
     last = float(state.get(session_id, 0))
-    if now - last < min_interval:
-        return False
-    state[session_id] = now
+    return now - last >= min_interval
+
+
+def antispam_mark(session_id):
+    """Фиксирует успешную отправку в .last-notify.json. Вызывать только после
+    того, как Telegram подтвердил отправку."""
+    if not session_id:
+        return
+    state = load_state()
+    state[session_id] = datetime.now().timestamp()
     # не раздуваем файл: храним только последние 50 сессий
     if len(state) > 50:
         state = dict(sorted(state.items(), key=lambda kv: kv[1])[-50:])
     save_state(state)
-    return True
 
 
 def clean_text(text):
@@ -142,9 +171,15 @@ def clean_text(text):
 
 def api_call(cfg, method, params=None, files=None, timeout=15):
     """Вызов Telegram Bot API. files — {field: (filename, bytes, mime)} для multipart.
-    Возвращает распарсенный ответ или None при ошибке сети."""
+    Возвращает распарсенный ответ или None при ошибке сети.
+
+    api_base в конфиге позволяет сменить endpoint — официальный self-hosted
+    telegram-bot-api server и тестовые моки работают через него же.
+    Переменная окружения TELEGRAM_API_BASE — то же самое без правки конфига."""
     token = cfg.get("bot_token", "")
-    url = "https://api.telegram.org/bot{}/{}".format(token, method)
+    base = (cfg.get("api_base") or os.environ.get("TELEGRAM_API_BASE")
+            or "https://api.telegram.org").rstrip("/")
+    url = "{}/bot{}/{}".format(base, token, method)
     params = {k: clean_text(v) if isinstance(v, str) else v for k, v in (params or {}).items()}
     if files:
         boundary = "----devinnotify{}".format(os.urandom(8).hex())
@@ -179,6 +214,25 @@ def api_call(cfg, method, params=None, files=None, timeout=15):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        # у HTTP-ошибок Telegram всегда JSON-тело с description — только оно
+        # различает безобидное «message is not modified» (тап по уже активной
+        # кнопке) и настоящие сбои. Возвращаем его структурированно, чтобы
+        # вызывающий мог среагировать, а не просто None как при обрыве сети.
+        err = {"ok": False, "error_code": e.code}
+        desc = ""
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+            if isinstance(body, dict):
+                for k in ("error_code", "description", "parameters"):
+                    if k in body:
+                        err[k] = body[k]
+                desc = body.get("description") or ""
+        except Exception:
+            pass
+        if "message is not modified" not in desc:
+            log("telegram api {} http {}: {}".format(method, e.code, desc or e))
+        return err
     except Exception as e:
         log("telegram api {} network error: {}".format(method, e))
         return None
@@ -246,6 +300,22 @@ def redact(text):
     text = REDACT_ASSIGNMENT.sub(lambda m: "{}{}{}[redacted]{}".format(
         m.group(1), m.group(2), m.group(3), m.group(5)), text)
     return text
+
+
+def is_compaction_summary(text):
+    """True, если текст — компактизационная сводка Devin, а не ответ пользователю.
+
+    При компакции контекста Devin инъектирует в сессию assistant-ноду, чей
+    контент начинается с <summary> — структурно она неотличима от финала
+    (нет tool_calls, finish_reason=stop), но это машинная сводка истории,
+    после которой агент продолжает работать. Других структурных маркеров
+    нет (metadata/extensions идентичны нормальным финалам) — проверено на
+    живой базе, поэтому единственный сигнал — сам тег в начале контента.
+    Ложное срабатывание возможно лишь если пользователь сам попросит ответ,
+    начинающийся с <summary> — пропуск одного уведомления дешевле, чем
+    регулярные сводки вместо ответов (в активной базе таких нод сотни).
+    """
+    return (text or "").strip().startswith("<summary")
 
 
 ANSWER_MODES = ("status_only", "preview", "full_text")
@@ -348,6 +418,17 @@ SETTINGS_STRINGS = {
         "cf_hint": "Тап по чату переключает. Запись фильтра совпадает с названием чата, путём проекта или именем его папки — проектные записи можно добавить в config.json.",
         "cf_empty": "Известных чатов пока нет — они появятся здесь после работы сессий.",
         "cf_inlist": "В списке фильтра: {}",
+        "fb_saved": "✓ Сохранено",
+        "fb_already": "Уже выбрано",
+        "fb_cf_mute": "🔕 {} — заглушён",
+        "fb_cf_sound": "✅ {} — звучит",
+        "fb_cf_mode": "⇄ Режим фильтра: {}",
+        "sub_mode_btn": "📝 Тип сообщений ›",
+        "sub_fmt_btn": "📄 Вид получения ответа ›",
+        "sub_mode_title": "📝 Тип сообщений",
+        "sub_fmt_title": "📄 Вид получения ответа",
+        "sub_mode_desc": "Что показывать из ответа Devin:\n🚫 Статус — только факт завершения\n✉️ Превью — начало ответа\n📃 Полный — весь ответ целиком",
+        "sub_fmt_desc": "Как доставлять текст ответа:\n📄 .txt файл — вложением, удобно для длинных\n💬 Текстом — прямо в сообщении",
         "back_btn": "‹ Назад",
     },
     "en": {
@@ -380,6 +461,17 @@ SETTINGS_STRINGS = {
         "cf_hint": "Tap a chat to toggle. A filter entry matches the chat title, the project path or its folder name — project entries can be added in config.json.",
         "cf_empty": "No known chats yet — they will appear here after sessions run.",
         "cf_inlist": "In filter list: {}",
+        "fb_saved": "✓ Saved",
+        "fb_already": "Already selected",
+        "fb_cf_mute": "🔕 {} — muted",
+        "fb_cf_sound": "✅ {} — unmuted",
+        "fb_cf_mode": "⇄ Filter mode: {}",
+        "sub_mode_btn": "📝 Message type ›",
+        "sub_fmt_btn": "📄 Answer delivery ›",
+        "sub_mode_title": "📝 Message type",
+        "sub_fmt_title": "📄 Answer delivery",
+        "sub_mode_desc": "How much of Devin's answer to show:\n🚫 Status — completion fact only\n✉️ Preview — beginning of the answer\n📃 Full — the entire answer",
+        "sub_fmt_desc": "How to deliver the answer text:\n📄 .txt file — as attachment, good for long ones\n💬 Text — right in the message",
         "back_btn": "‹ Back",
     },
 }
@@ -392,10 +484,21 @@ def tr(cfg, key):
 
 
 def settings_keyboard(cfg):
-    """Inline-клавиатура панели настроек, отражающая текущее состояние."""
-    mode = get_answer_mode(cfg)
-    fmt = cfg.get("answer_format", "file")
+    """Inline-клавиатура главной панели — навигация по разделам.
+    Режим и формат вынесены в подменю: главная не вываливает всё сразу."""
     red = cfg.get("redact_secrets", True)
+    return {"inline_keyboard": [
+        [{"text": tr(cfg, "sub_mode_btn"), "callback_data": "sub_mode"}],
+        [{"text": tr(cfg, "sub_fmt_btn"), "callback_data": "sub_fmt"}],
+        [{"text": tr(cfg, "redact_on") if red else tr(cfg, "redact_off"),
+          "callback_data": "toggle_redact"}],
+        [{"text": tr(cfg, "chats_btn"), "callback_data": "chats_panel"}],
+    ]}
+
+
+def mode_keyboard(cfg):
+    """Клавиатура подменю типа сообщений: три режима + назад."""
+    mode = get_answer_mode(cfg)
     mark = lambda label, cur: label + (" ✓" if cur else "")
     return {"inline_keyboard": [
         [
@@ -403,18 +506,45 @@ def settings_keyboard(cfg):
             {"text": mark(tr(cfg, "m_preview"), mode == "preview"), "callback_data": "mode_preview"},
             {"text": mark(tr(cfg, "m_full"), mode == "full_text"), "callback_data": "mode_full"},
         ],
+        [{"text": tr(cfg, "back_btn"), "callback_data": "back_settings"}],
+    ]}
+
+
+def fmt_keyboard(cfg):
+    """Клавиатура подменю вида получения ответа: файл/текст + назад."""
+    fmt = cfg.get("answer_format", "file")
+    mark = lambda label, cur: label + (" ✓" if cur else "")
+    return {"inline_keyboard": [
         [
             {"text": mark(tr(cfg, "fmt_file"), fmt == "file"), "callback_data": "fmt_file"},
             {"text": mark(tr(cfg, "fmt_text"), fmt != "file"), "callback_data": "fmt_text"},
         ],
-        [
-            {"text": tr(cfg, "redact_on") if red else tr(cfg, "redact_off"),
-             "callback_data": "toggle_redact"},
-        ],
-        [
-            {"text": tr(cfg, "chats_btn"), "callback_data": "chats_panel"},
-        ],
+        [{"text": tr(cfg, "back_btn"), "callback_data": "back_settings"}],
     ]}
+
+
+def _mode_name(cfg):
+    mode = get_answer_mode(cfg)
+    n = int(cfg.get("preview_chars", DEFAULT_PREVIEW_CHARS) or DEFAULT_PREVIEW_CHARS)
+    name = tr(cfg, "mode_names")[mode]
+    return name.format(n) if mode == "preview" else name
+
+
+def mode_panel_text(cfg):
+    return "{}\n\n{}\n\n{}".format(
+        tr(cfg, "sub_mode_title"),
+        tr(cfg, "sub_mode_desc"),
+        tr(cfg, "state_mode").format(_mode_name(cfg)),
+    )
+
+
+def fmt_panel_text(cfg):
+    fmt = cfg.get("answer_format", "file")
+    return "{}\n\n{}\n\n{}".format(
+        tr(cfg, "sub_fmt_title"),
+        tr(cfg, "sub_fmt_desc"),
+        tr(cfg, "state_fmt").format(tr(cfg, "f_file") if fmt == "file" else tr(cfg, "f_text")),
+    )
 
 
 MAX_CHATS_PANEL_ROWS = 10
@@ -440,6 +570,18 @@ def chats_panel_text(cfg, chats):
     return "\n".join(parts)
 
 
+def chat_cb_id(title):
+    """Короткий стабильный id чата для callback_data кнопок фильтра.
+
+    Индекс использовать нельзя: порядок чатов в панели зависит от свежести
+    активности и может измениться между рендером и тапом — тап по строке
+    переключил бы не тот чат. Хеш от названия стабилен, коллизии на ≤25
+    чатах практически исключены, в лимит 64 байта callback_data помещается.
+    """
+    import hashlib
+    return hashlib.sha1((title or "").encode("utf-8")).hexdigest()[:10]
+
+
 def chats_keyboard(cfg, chats):
     """Inline-клавиатура фильтра: режим, по кнопке на чат (✅/🔕 — эффективное
     состояние), назад. Иконка показывает, приходят ли уведомления СЕЙЧАС —
@@ -447,12 +589,12 @@ def chats_keyboard(cfg, chats):
     wl = cfg.get("chat_filter") == "whitelist"
     mode = tr(cfg, "cf_wl") if wl else tr(cfg, "cf_bl")
     rows = [[{"text": tr(cfg, "cf_mode_btn").format(mode), "callback_data": "cf_mode"}]]
-    for i, ch in enumerate(chats[:MAX_CHATS_PANEL_ROWS]):
+    for ch in chats[:MAX_CHATS_PANEL_ROWS]:
         on = chat_allowed(cfg, ch.get("title"), ch.get("project"))
         title = (ch.get("title") or "?")[:30]
         rows.append([{
             "text": "{} {}".format("✅" if on else "🔕", title),
-            "callback_data": "cf_tog:{}".format(i),
+            "callback_data": "cf_tog:{}".format(chat_cb_id(ch.get("title"))),
         }])
     rows.append([{"text": tr(cfg, "back_btn"), "callback_data": "back_settings"}])
     return {"inline_keyboard": rows}
@@ -486,10 +628,13 @@ def menu_keyboard(cfg):
 
 def save_config_keys(updates):
     """Атомарно обновляет ключи config.json (читает свежий файл, пишет через tmp)."""
-    try:
-        cfg = load_config()
-    except Exception:
-        cfg = {}
+    cfg = load_config()
+    if not cfg and os.path.exists(CONFIG_PATH) and os.path.getsize(CONFIG_PATH) > 2:
+        # файл есть, но не парсится (опечатка при ручной правке) — затирать
+        # пользовательские токен/настройки пустышкой нельзя: лучше пропуск
+        # изменения, токен дороже. После исправления файла всё заработает само.
+        log("save_config_keys: config.json битый — изменения не сохранены")
+        return
     cfg.update(updates)
     os.makedirs(DATA_DIR, exist_ok=True)
     tmp = CONFIG_PATH + ".tmp"
@@ -579,11 +724,13 @@ def find_sessions_db():
     return candidates[0] if candidates else ""
 
 
-def resolve_session_title(project_dir, cfg):
+def resolve_session_title(project_dir, cfg, session_id=None):
     """Ищет название чата в sessions.db Devin Desktop (только чтение).
 
-    Стратегия: среди сессий с тем же working_directory берём самую свежую
-    по last_activity_at — сессия, чей ход только что завершился, свежая по определению.
+    Сначала — точное попадание по session_id из payload хука: при нескольких
+    сессиях в одном проекте проектный подбор мог приписать название соседней
+    более активной сессии. Fallback — самая свежая по last_activity_at сессия
+    с тем же working_directory (payload старых версий мог быть без session_id).
     Возвращает (title_or_none, slug_or_none).
     """
     try:
@@ -596,6 +743,13 @@ def resolve_session_title(project_dir, cfg):
             )
         )
         con.close()
+
+        if session_id:
+            for sid, title, wdir, act in rows:
+                if sid == session_id:
+                    if title and title.startswith(INTERNAL_TITLE_PREFIXES):
+                        return None, None
+                    return title or None, sid
 
         norm = lambda p: os.path.normcase(os.path.normpath(p or ""))
         best = None
@@ -710,7 +864,7 @@ def main():
         log("skip hidden session: {}".format(session_id))
         return
 
-    title, slug = resolve_session_title(project_dir, cfg)
+    title, slug = resolve_session_title(project_dir, cfg, session_id)
 
     # Служебные сессии Devin (генерация названия чата и т.п.) — пропускаем молча
     skip_prefixes = tuple(cfg.get("skip_title_prefixes") or ()) + INTERNAL_TITLE_PREFIXES
@@ -730,7 +884,15 @@ def main():
     if not antispam_check(session_id, min_interval):
         return
 
-    if send_notification(cfg, chat_name, project_dir, payload.get("last_assistant_message")):
+    answer_text = payload.get("last_assistant_message")
+    if is_compaction_summary(answer_text):
+        # компактизационная сводка — не ответ; сам Stop при этом легитимен
+        # (раз Devin его вызвал), поэтому шлём статус без текста
+        log("answer is compaction summary — sending status only")
+        answer_text = None
+
+    if send_notification(cfg, chat_name, project_dir, answer_text):
+        antispam_mark(session_id)
         log("sent: чат {!r} проект {}".format(chat_name, project_dir))
 
 

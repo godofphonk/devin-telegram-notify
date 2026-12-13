@@ -13,5 +13,6 @@
   "watch_enabled": true,
   "watch_interval_seconds": 3,
   "watch_quiet_seconds": 3,
-  "debug_payload": false
+  "debug_payload": false,
+  "api_base": "https://api.telegram.org"
 }
