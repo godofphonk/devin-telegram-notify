@@ -252,6 +252,31 @@ def s5_watcher():
         n3 = len(mock.by_method("sendMessage"))
         check("дедуп по request_id", first_dup <= 1 and n3 == n2, "n1={} n2={} n3={}".format(n1, n2, n3))
 
+        # pc mode: watch-путь тоже молчит и консумирует (не копит на потом)
+        mock.clear()
+        cfg = env.app_config()
+        cfg["mobile_mode"] = False
+        env.write_app_config(cfg)
+        time.sleep(1)
+        env.add_final("alpha", "пк-режим тишина альфа")
+        time.sleep(4)
+        check("pc mode: watch-путь молчит", len(mock.by_method("sendMessage")) == 0)
+        # обратно в mobile — накопленное НЕ выплёскивается, но новое идёт
+        cfg["mobile_mode"] = True
+        env.write_app_config(cfg)
+        time.sleep(1)
+        mock.clear()
+        env.add_final("alpha", "снова мобильный режим альфа")
+        deadline = time.time() + 8
+        got = []
+        while time.time() < deadline:
+            got = [t for t in notif_texts(mock) if "альфа" in t]
+            if got:
+                break
+            time.sleep(0.2)
+        check("mobile обратно: новое уведомление идёт", any("снова мобильный" in t for t in got), got)
+        check("pc-пропущенное не выплеснулось", not any("пк-режим тишина" in t for t in notif_texts(mock)))
+
         # tool-ходы не уведомляют
         mock.clear()
         env.add_tool_turn("beta")

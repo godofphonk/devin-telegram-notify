@@ -338,6 +338,12 @@ def cycle(cfg, state, quiet, lookback_h, seed):
                 entry["pending"] = None
                 continue
             chat_name = title or sid[:12]
+            if not cfg.get("mobile_mode", True):
+                # режим ПК — мастер-выключатель: глушим и консумируем сразу,
+                # иначе при возврате в mobile накопленное выплеснется пачкой
+                entry["keys"].append(pend["key"])
+                entry["pending"] = None
+                continue
             if not notify.chat_allowed(cfg, chat_name, wdir):
                 # фильтр: ключ метим обработанным — молча пропускаем и не
                 # всплываем при снятии фильтра; антиспам не расходуется
