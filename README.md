@@ -21,6 +21,10 @@ Details: `notify.py` reads the hook payload from stdin and sends a message via t
 |------|---------|
 | `notify.py` | Notification sender script (Stop hook) |
 | `watch.py` | Watcher daemon — polls `sessions.db`, covers child sessions, serves the Telegram settings panel |
+| `acp_bridge.py` | Persistent ACP client (`devin acp --process-model daemon`): JSON-RPC transport, event demux, permission routing |
+| `chatdb.py` | Read-only `sessions.db` layer: project grouping, main-chain walking, history rendering |
+| `chat_control.py` | Telegram chat-control UI: folders → chats → view/write/cancel, permissions, audit, lockdown |
+| `migrate_daemon_mode.py` | One-key migration of Devin config to `process_model=daemon` (and rollback) |
 | `ensure_watcher.py` | SessionStart hook — spawns the watcher if not running |
 | `install.py` / `uninstall.py` | Surgical hook installer/uninstaller for the manual path |
 | `setup_wizard.py` | Interactive bot token + chat_id setup |
@@ -124,6 +128,8 @@ Time: 2026-12-12 19:48:00
 | `watch_lookback_hours` | Ignore sessions inactive for longer than this, default `24` |
 | `debug_payload` | `true` dumps the hook payload and env to `hook-debug.jsonl` (debugging) |
 | `api_base` | Advanced: custom Bot API endpoint for a self-hosted `telegram-bot-api` server. Can also be set via the `TELEGRAM_API_BASE` env var without touching the config |
+| `devin_exe` | Chat control: path to the Devin CLI binary if not in the standard location |
+| `devin_cmd` | Chat control, advanced: full argv prefix replacing the binary path (list or string) — used by the test suite to substitute a fake agent |
 
 ## Settings panel in Telegram
 
@@ -149,6 +155,47 @@ How it works: the hook writes the question to a file and waits; the watcher (whi
 
 While the hook waits, the question is not yet visible in the app — the fallback timer is the worst-case delay. The "✋ I'll answer in the app" button under every question releases it instantly instead.
 
+## Chat control (browse, read and steer sessions from your phone)
+
+Beyond notifications, the 💬 button (or `/chats`) opens a full control surface inside the same Telegram chat:
+
+- **Folders → chats** — sessions grouped by project directory, each with a live status: 🟢 working · ❓ waiting for an answer · 🔐 waiting for a permission · ⏸ open on the PC · ⚪ idle time.
+- **Opening a chat** shows the conversation itself — user messages and final agent answers, read fast and read-only straight from `sessions.db` (no expensive ACP load just to look). «📜 Earlier» pages backwards through history.
+- **«✍️ Write a message»** — the next text you type is delivered to the session through ACP (`session/prompt`). The completion notification then arrives through the usual pipeline. The first write to a cold session attaches it (`session/load`) — that can take seconds; later writes are fast because the daemon keeps it warm.
+- **Permissions** — when the agent asks for approval and the session is attached through the bridge, the request arrives as a Telegram card showing the exact command, with buttons for every option the agent offered. Nothing is ever auto-approved.
+- **«⏹ Stop»** appears while your prompt is running and sends `session/cancel`.
+- **«⚡ Connect» / «🔌 Release»** — explicitly attach a session for exact live statuses, or unload it from the daemon to free memory.
+- **«➕ New chat»** inside a folder creates a fresh session with the right working directory — project skills/rules/hooks apply exactly as in Desktop.
+
+### Statuses and the daemon process model
+
+This installation is **migrated to daemon mode**: `"process_model": "daemon"` is set in the Devin config, so Desktop and the bot are equal clients of the same shared sessions. `session/list` exposes the exact state (`idle`/`waiting`/`working`, plus `held`) — cheap to poll, no guessing — and there is no locking in either direction: you can start a chat in Desktop, continue it from the phone, and pick it up back on the PC.
+
+For sessions not yet loaded into the daemon (`dss` absent in the list metadata) the UI falls back to honest heuristics: fresh activity in `sessions.db` means «working», otherwise idle-time.
+
+Migration tooling (already applied here; kept for rollback or reinstalls):
+
+```bash
+python migrate_daemon_mode.py status    # check current state
+python migrate_daemon_mode.py enable    # adds "process_model": "daemon" (config backed up first)
+python migrate_daemon_mode.py disable   # rollback
+```
+
+Rollback path: `disable`, then `devin daemon stop`, then restart Devin Desktop. The pre-migration config backup lives next to the config as `config.json.pre-daemon-backup`.
+
+### Control safety
+
+- Every control action (prompt, cancel, permission answer, attach, new session) is appended to `audit.jsonl` in the user-data directory with timestamp and session.
+- `/lockdown` instantly freezes all control: buttons stop working, compose is rejected, even permission answers are blocked — for the «my account is compromised» scenario. Unlocking is deliberately **local-only** (delete `.control-lockdown` in the user-data directory) because an unlock command coming from the same compromised account would prove nothing.
+- Writes go only to sessions; there is no arbitrary shell or file access surface in the bot at all.
+- Same hard rule as everywhere else: only the configured `chat_id` is served.
+
+### Requirements and honest limitations
+
+- `devin auth login` once — the CLI key is what the bridge uses for prompts. Everything else (browsing, statuses, history) works without it.
+- First `session/load` in a cold daemon can take ~15-20 s (MCP warmup, once per daemon lifetime); warm loads measure in fractions of a second even for large sessions.
+- The bot UI is menu-driven, not a live stream: the open chat panel refreshes itself while events flow, but Telegram rate limits rule out per-second streaming — the completion notification is the definitive signal.
+
 ## Mobile / PC mode
 
 The settings panel's top button is the master switch:
@@ -168,9 +215,12 @@ The bot's own interactive surface (the settings panel itself) stays responsive i
 The `tests/` directory contains a black-box end-to-end suite that needs no real Telegram and no real Devin:
 
 ```bash
-python tests/run_e2e.py      # Windows scenarios, ~4 min
-python tests/run_posix.py    # install/uninstall/hook chain in a clean Linux container (needs Docker)
+python tests/run_e2e.py              # core notify/watch scenarios, ~4 min
+python tests/run_chatcontrol_e2e.py  # chat control: navigation, compose→prompt→notification, permissions, cancel, lockdown
+python tests/run_posix.py            # install/uninstall/hook chain in a clean Linux container (needs Docker)
 ```
+
+The chat-control suite drives the entire ACP path for real: `tests/fake_acp.py` emulates the `devin acp` JSON-RPC agent (handshake, replay, streaming, blocking permission requests, cancellation) while writing final assistant nodes into the fabricated `sessions.db` — so the completion notification travels the genuine watcher pipeline end-to-end.
 
 It simulates a clean machine by redirecting `APPDATA`/`HOME` into a temp directory, fabricates a `sessions.db` using the real Devin Desktop schema, and replaces Telegram with a mock Bot API server (`tests/mock_telegram.py`) that records every call and can script `getUpdates` — so even settings-panel button taps are exercised for real. Coverage: fresh install (`install.py` + wizard, both chat_id paths), hook and watcher paths (cyrillic, compaction summaries, dedupe, hidden sessions, quiet mode), the chat filter in both modes, the settings panel end-to-end, answer-mode matrix, secret redaction, install/uninstall round-trips, legacy migration, and Telegram API outage resilience. The suite stops the live watcher for the duration of the run (the singleton mutex is global) and restarts it afterwards.
 
@@ -187,6 +237,7 @@ It simulates a clean machine by redirecting `APPDATA`/`HOME` into a temp directo
 - Notifications go strictly to one hardcoded `chat_id` — use your personal user id (from @userinfobot), not a group or channel: everyone in that chat would see your session titles and project paths. Nobody else receives anything.
 - The answer text is the most sensitive part: it can embed proprietary code, logs, internal paths and occasionally secrets. Telegram chats are not end-to-end encrypted — that's why the default mode is a short `preview`, not the full text, and why `redact_secrets` is on by default. Treat `full_text` as a personal-use mode.
 - The bot is not a server: it only polls Telegram's `getUpdates` for the settings panel. Commands and button taps are honored **only from the configured `chat_id`** — anything from anyone else is ignored, so nobody else can change your settings or trigger actions.
+- Chat control makes your Telegram account a remote control for the machine: anyone who can send prompts through the bot drives the agent with your user permissions. Guard the Telegram account (cloud password/2FA), treat `/lockdown` as the emergency brake, and review `audit.jsonl` if anything looks off. Permission requests are never auto-approved, but sessions running in bypass mode execute without asking — the prompt channel is the only gate there, which is a conscious configuration choice.
 - The only secret is the token in `config.json`: whoever has it can post as the bot. `config.json` is excluded from git via `.gitignore` — never publish or commit it.
 - If the token leaks — revoke it via @BotFather (`/revoke`) and put the new one in `config.json`.
 
