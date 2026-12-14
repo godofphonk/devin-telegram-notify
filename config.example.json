@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "mobile_mode": true,
   "bot_token": "ВСТАВЬ_ТОКЕН_ОТ_BOTFATHER",
   "chat_id": "",
   "min_interval_seconds": 30,

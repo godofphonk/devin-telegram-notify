@@ -125,6 +125,8 @@ def main():
         return 0
     if not cfg.get("enabled", True):
         return 0
+    if not cfg.get("mobile_mode", True):
+        return 0  # режим ПК — вопросы не перехватываем, остаются в приложении
     mode = cfg.get("question_mode", "answer")
     if mode not in ("notify", "answer"):
         return 0

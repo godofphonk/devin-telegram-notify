@@ -149,6 +149,15 @@ How it works: the hook writes the question to a file and waits; the watcher (whi
 
 While the hook waits, the question is not yet visible in the app — the fallback timer is the worst-case delay. The "✋ I'll answer in the app" button under every question releases it instantly instead.
 
+## Mobile / PC mode
+
+The settings panel's top button is the master switch:
+
+- **📱 Mobile mode** (default) — everything goes to Telegram: completion notifications and interactive questions.
+- **💻 PC mode** — Telegram goes completely silent: no notifications, and questions are never intercepted — they appear in the Devin app natively, instantly. Useful when you're at the computer and already have Devin's own desktop notifications; switch back to mobile when you step away with just your phone.
+
+The bot's own interactive surface (the settings panel itself) stays responsive in both modes, so you can always switch back. Same effect as `"mobile_mode": false` in `config.json`.
+
 ## Disabling
 
 - Temporarily: set `"enabled": false` in `config.json`.

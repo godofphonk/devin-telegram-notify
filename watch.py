@@ -698,6 +698,8 @@ def handle_update(cfg, upd, state):
                 notify.save_config_keys({k: v})
         elif data == "toggle_redact":
             notify.save_config_keys({"redact_secrets": not cur.get("redact_secrets", True)})
+        elif data == "toggle_mobile":
+            notify.save_config_keys({"mobile_mode": not cur.get("mobile_mode", True)})
         else:
             answer()
             return
@@ -705,7 +707,11 @@ def handle_update(cfg, upd, state):
             new_cfg = notify.load_config()  # перечитываем — панель показывает новое состояние
         except Exception:
             return
-        answer(notify.tr(new_cfg, "fb_already" if already else "fb_saved"))
+        if data == "toggle_mobile":
+            # режим — мастер-выключатель, тост объясняет семантику, а не просто «сохранено»
+            answer(notify.tr(new_cfg, "fb_mm_mobile" if new_cfg.get("mobile_mode", True) else "fb_mm_pc"))
+        else:
+            answer(notify.tr(new_cfg, "fb_already" if already else "fb_saved"))
         # перерендер в контексте: режим/формат — своё подменю (тап мог прийти
         # и со старой панели — тогда она превращается в подменю, это нормально),
         # redact — главная панель

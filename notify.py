@@ -445,6 +445,12 @@ SETTINGS_STRINGS = {
         "fb_q_done": "✓ Все ответы отправлены",
         "fb_q_native": "Отвечай в приложении",
         "back_btn": "‹ Назад",
+        "mm_mobile": "📱 Режим: мобильный",
+        "mm_pc": "💻 Режим: ПК",
+        "state_mm_mobile": "Режим: 📱 мобильный — всё приходит в Telegram",
+        "state_mm_pc": "Режим: 💻 ПК — в Telegram тишина, всё в приложении",
+        "fb_mm_mobile": "📱 Мобильный режим — уведомления и вопросы в Telegram",
+        "fb_mm_pc": "💻 Режим ПК — Telegram молчит, отвечай в приложении",
     },
     "en": {
         "panel": "⚙️ Notification settings",
@@ -503,6 +509,12 @@ SETTINGS_STRINGS = {
         "fb_q_done": "✓ All answers sent",
         "fb_q_native": "Answer in the app",
         "back_btn": "‹ Back",
+        "mm_mobile": "📱 Mode: mobile",
+        "mm_pc": "💻 Mode: PC",
+        "state_mm_mobile": "Mode: 📱 mobile — everything goes to Telegram",
+        "state_mm_pc": "Mode: 💻 PC — Telegram stays silent, answer in the app",
+        "fb_mm_mobile": "📱 Mobile mode — notifications and questions in Telegram",
+        "fb_mm_pc": "💻 PC mode — Telegram silent, answer in the app",
     },
 }
 
@@ -517,7 +529,10 @@ def settings_keyboard(cfg):
     """Inline-клавиатура главной панели — навигация по разделам.
     Режим и формат вынесены в подменю: главная не вываливает всё сразу."""
     red = cfg.get("redact_secrets", True)
+    mobile = cfg.get("mobile_mode", True)
     return {"inline_keyboard": [
+        [{"text": tr(cfg, "mm_mobile") if mobile else tr(cfg, "mm_pc"),
+          "callback_data": "toggle_mobile"}],
         [{"text": tr(cfg, "sub_mode_btn"), "callback_data": "sub_mode"}],
         [{"text": tr(cfg, "sub_fmt_btn"), "callback_data": "sub_fmt"}],
         [{"text": tr(cfg, "redact_on") if red else tr(cfg, "redact_off"),
@@ -638,8 +653,10 @@ def settings_panel_text(cfg):
     mode_name = tr(cfg, "mode_names")[mode]
     if mode == "preview":
         mode_name = mode_name.format(n)
-    return "{}\n\n{}\n{}\n{}\n\n{}".format(
+    mobile = cfg.get("mobile_mode", True)
+    return "{}\n\n{}\n{}\n{}\n{}\n\n{}".format(
         tr(cfg, "panel"),
+        tr(cfg, "state_mm_mobile") if mobile else tr(cfg, "state_mm_pc"),
         tr(cfg, "state_mode").format(mode_name),
         tr(cfg, "state_fmt").format(tr(cfg, "f_file") if fmt == "file" else tr(cfg, "f_text")),
         tr(cfg, "state_redact").format(tr(cfg, "on") if red else tr(cfg, "off")),
@@ -970,6 +987,9 @@ def main():
 
     if not cfg.get("enabled", True):
         return
+    if not cfg.get("mobile_mode", True):
+        return  # режим ПК — в Telegram не шлём вообще ничего
+
     token = cfg.get("bot_token", "")
     chat_id = cfg.get("chat_id", "")
     if not token or not chat_id:

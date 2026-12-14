@@ -176,6 +176,18 @@ def s4_hook():
         env.run("notify.py", input_text=json.dumps({"session_id": "alpha", "last_assistant_message": "текст"}), mock_url=mock.url, cwd=wdir)
         check("blacklist молчит", len(mock.by_method("sendMessage")) == 0)
 
+        # pc mode — полная тишина даже без фильтра
+        mock.clear()
+        cfg = env.app_config()
+        cfg["chat_filter_list"] = []
+        cfg["mobile_mode"] = False
+        env.write_app_config(cfg)
+        env.run("notify.py", input_text=json.dumps({"session_id": "alpha", "last_assistant_message": "текст"}), mock_url=mock.url, cwd=wdir)
+        check("pc mode: уведомления молчат", len(mock.by_method("sendMessage")) == 0)
+        cfg["mobile_mode"] = True
+        env.write_app_config(cfg)
+        env.run("notify.py", input_text=json.dumps({"session_id": "alpha", "last_assistant_message": "текст"}), mock_url=mock.url, cwd=wdir)
+        check("mobile mode: уведомления снова идут", len(mock.by_method("sendMessage")) == 1)
 
         # пустой stdin / мусор — не падает
         r2 = env.run("notify.py", input_text="", mock_url=mock.url, cwd=wdir)
@@ -315,6 +327,23 @@ def s6_panel():
             cbs = [b["callback_data"] for row in panel["reply_markup"]["inline_keyboard"] for b in row]
             check("главная: навигация sub_mode/sub_fmt", "sub_mode" in cbs and "sub_fmt" in cbs, cbs)
             check("главная: нет прямых mode_*", not any(c.startswith("mode_") for c in cbs), cbs)
+            check("главная: переключатель mobile/pc", "toggle_mobile" in cbs, cbs)
+
+        # переключатель mobile/pc — флипает конфиг и возвращается
+        mock.inject_callback("toggle_mobile")
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            if env.app_config().get("mobile_mode") is False:
+                break
+            time.sleep(0.2)
+        check("toggle_mobile → pc mode записан", env.app_config().get("mobile_mode") is False)
+        mock.inject_callback("toggle_mobile")
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            if env.app_config().get("mobile_mode") is True:
+                break
+            time.sleep(0.2)
+        check("toggle_mobile → обратно в mobile", env.app_config().get("mobile_mode") is True)
 
         # навигация в подменю типа сообщений
         mock.clear()
@@ -944,6 +973,27 @@ def s15_questions():
                 break
             time.sleep(0.3)
         check("notify: текст-плашка в telegram", note_shown)
+
+        # --- сценарий 4.5: pc mode — вопрос вообще не перехватывается ---
+        mock.clear()
+        cfg_pc = env.app_config()
+        cfg_pc["mobile_mode"] = False
+        env.write_app_config(cfg_pc)
+        qdir = os.path.join(env.appdata, "devin-telegram-notify", "questions")
+        qfiles_before = set(os.listdir(qdir)) if os.path.isdir(qdir) else set()
+        t0 = time.time()
+        p = run_hook(questions_payload)
+        out, _ = p.communicate(timeout=10)
+        dt = time.time() - t0
+        qfiles_after = set(os.listdir(qdir)) if os.path.isdir(qdir) else set()
+        check("pc mode: хук вышел мгновенно", dt < 6, "{:.1f}s".format(dt))
+        check("pc mode: stdout пуст", not (out or b"").strip())
+        check("pc mode: question-файл не создан", qfiles_after == qfiles_before, str(qfiles_after - qfiles_before))
+        time.sleep(3)
+        check("pc mode: в telegram ничего не ушло",
+              not any("Кофе или чай" in (m["params"].get("text") or "") for m in mock.by_method("sendMessage")))
+        cfg_pc["mobile_mode"] = True
+        env.write_app_config(cfg_pc)
 
         # --- сценарий 5: мёртвый watcher — хук не держит вопрос ---
         cfg3 = env.app_config()
