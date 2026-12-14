@@ -429,6 +429,21 @@ SETTINGS_STRINGS = {
         "sub_fmt_title": "📄 Вид получения ответа",
         "sub_mode_desc": "Что показывать из ответа Devin:\n🚫 Статус — только факт завершения\n✉️ Превью — начало ответа\n📃 Полный — весь ответ целиком",
         "sub_fmt_desc": "Как доставлять текст ответа:\n📄 .txt файл — вложением, удобно для длинных\n💬 Текстом — прямо в сообщении",
+        "q_title": "❓ Агент ждёт ответа",
+        "q_progress": "Вопрос {}/{}",
+        "q_free_hint": "…или напиши свой ответ — нажми «✏️ Ответить сообщением»",
+        "q_armed_hint": "✏️ Напиши ответ следующим сообщением в этот чат",
+        "q_done_btn": "✓ Готово",
+        "q_text_btn": "✏️ Ответить сообщением",
+        "q_native_btn": "✋ Отвечу в приложении",
+        "fb_q_armed": "✏️ Жду сообщение с ответом",
+        "q_expired": "⌛ Время ожидания вышло — ответь в приложении",
+        "q_sent_note": "✓ Ответы переданы агенту",
+        "q_notify_note": "(это уведомление — отвечай в приложении Devin)",
+        "q_multi_hint": "можно выбрать несколько, затем «Готово»",
+        "fb_q_got": "✓ Принято ({}/{})",
+        "fb_q_done": "✓ Все ответы отправлены",
+        "fb_q_native": "Отвечай в приложении",
         "back_btn": "‹ Назад",
     },
     "en": {
@@ -472,6 +487,21 @@ SETTINGS_STRINGS = {
         "sub_fmt_title": "📄 Answer delivery",
         "sub_mode_desc": "How much of Devin's answer to show:\n🚫 Status — completion fact only\n✉️ Preview — beginning of the answer\n📃 Full — the entire answer",
         "sub_fmt_desc": "How to deliver the answer text:\n📄 .txt file — as attachment, good for long ones\n💬 Text — right in the message",
+        "q_title": "❓ Agent is waiting for an answer",
+        "q_progress": "Question {}/{}",
+        "q_free_hint": "…or tap «✏️ Answer with a message» to type your own",
+        "q_armed_hint": "✏️ Type your answer as the next message in this chat",
+        "q_done_btn": "✓ Done",
+        "q_text_btn": "✏️ Answer with a message",
+        "q_native_btn": "✋ I'll answer in the app",
+        "fb_q_armed": "✏️ Waiting for your message",
+        "q_expired": "⌛ Timed out — answer in the app",
+        "q_sent_note": "✓ Answers passed to the agent",
+        "q_notify_note": "(notification only — answer in the Devin app)",
+        "q_multi_hint": "pick several, then «Done»",
+        "fb_q_got": "✓ Got it ({}/{})",
+        "fb_q_done": "✓ All answers sent",
+        "fb_q_native": "Answer in the app",
         "back_btn": "‹ Back",
     },
 }
@@ -615,6 +645,96 @@ def settings_panel_text(cfg):
         tr(cfg, "state_redact").format(tr(cfg, "on") if red else tr(cfg, "off")),
         tr(cfg, "warn"),
     )
+
+
+def question_summary_text(cfg, rec, project_label):
+    """Финализированное сообщение после передачи ответов агенту — со сводкой,
+    какой ответ на какой вопрос ушёл. Иначе сообщение просто затиралось плашкой
+    «переданы» и юзер не видел, что именно он наотвечал."""
+    lines = [tr(cfg, "q_sent_note")]
+    if project_label:
+        lines.append(project_label)
+    lines.append("")
+    answers = rec.get("answers") or {}
+    for i, q in enumerate(rec.get("questions") or []):
+        ent = answers.get(str(i)) or {}
+        sel = ent.get("selected") or []
+        custom = (ent.get("custom_text") or "").strip()
+        parts = list(sel)
+        if custom and custom not in parts:
+            parts.append(custom)
+        ans = "; ".join(p for p in parts if p) or "—"
+        qtext = (q.get("question") or "?").replace("\n", " ")
+        if len(qtext) > 80:
+            qtext = qtext[:77] + "…"
+        hdr = "[{}] ".format(q.get("header")) if q.get("header") else ""
+        lines.append("{}. {}{} → {}".format(i + 1, hdr, qtext, ans))
+    return "\n".join(lines)
+
+
+def question_msg_text(cfg, rec, project_label):
+    """Текст сообщения с вопросом агента. rec — запись question-файла."""
+    qs = rec.get("questions") or []
+    total = len(qs)
+    cur_i = min(int(rec.get("current_q") or 0), max(total - 1, 0))
+    q = qs[cur_i] if qs else {}
+    lines = [tr(cfg, "q_title")]
+    if project_label:
+        lines.append(project_label)
+    lines.append("")
+    if total > 1:
+        lines.append("{} {}".format(tr(cfg, "q_progress").format(cur_i + 1, total),
+                                    "[{}]".format(q.get("header")) if q.get("header") else ""))
+    elif q.get("header"):
+        lines.append("[{}]".format(q.get("header")))
+    lines.append(q.get("question") or "?")
+    if q.get("multi_select"):
+        lines.append("({})".format(tr(cfg, "q_multi_hint")))
+    if rec.get("mode") == "notify":
+        lines.append("")
+        lines.append(tr(cfg, "q_notify_note"))
+        # в notify-режиме кнопок нет — покажем варианты текстом
+        for opt in (q.get("options") or []):
+            lines.append("  • {} — {}".format(opt.get("label"), opt.get("description") or ""))
+    else:
+        lines.append("")
+        if rec.get("awaiting_text") is not None:
+            lines.append(tr(cfg, "q_armed_hint"))
+        else:
+            lines.append(tr(cfg, "q_free_hint"))
+    return "\n".join(lines)
+
+
+def question_keyboard(cfg, rec):
+    """Кнопки вариантов активного вопроса. None — если вопросов нет/notify-режим."""
+    if rec.get("mode") == "notify":
+        return None
+    qs = rec.get("questions") or []
+    if not qs:
+        return None
+    cur_i = min(int(rec.get("current_q") or 0), len(qs) - 1)
+    q = qs[cur_i]
+    qid = rec.get("qid")
+    multi = bool(q.get("multi_select"))
+    sel = set((rec.get("sel_buf") or {}).get(str(cur_i)) or [])
+    rows = []
+    for oi, opt in enumerate(q.get("options") or []):
+        label = (opt.get("label") or "?")[:40]
+        if multi:
+            label = ("✓ " if oi in sel else "") + label
+            cb = "qt:{}:{}:{}".format(qid, cur_i, oi)
+        else:
+            cb = "qa:{}:{}:{}".format(qid, cur_i, oi)
+        rows.append([{"text": label, "callback_data": cb}])
+    if multi:
+        rows.append([{"text": tr(cfg, "q_done_btn"), "callback_data": "qd:{}:{}".format(qid, cur_i)}])
+    if rec.get("awaiting_text") is None:
+        # текстовый ввод активируется только явным тапом — иначе интуитивно
+        # непонятно, куда писать, и случайные сообщения проглатывались бы
+        rows.append([{"text": tr(cfg, "q_text_btn"),
+                      "callback_data": "qf:{}:{}".format(qid, cur_i)}])
+    rows.append([{"text": tr(cfg, "q_native_btn"), "callback_data": "qn:{}".format(qid)}])
+    return {"inline_keyboard": rows}
 
 
 def menu_keyboard(cfg):
@@ -850,7 +970,6 @@ def main():
 
     if not cfg.get("enabled", True):
         return
-
     token = cfg.get("bot_token", "")
     chat_id = cfg.get("chat_id", "")
     if not token or not chat_id:

@@ -41,6 +41,8 @@ def is_our_command(cmd):
         return True
     if "devin-telegram-notify" in norm and "ensure_watcher.py" in norm:
         return True
+    if "devin-telegram-notify" in norm and "question_hook.py" in norm:
+        return True
     return False
 
 

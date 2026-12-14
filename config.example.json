@@ -14,5 +14,7 @@
   "watch_interval_seconds": 3,
   "watch_quiet_seconds": 3,
   "debug_payload": false,
-  "api_base": "https://api.telegram.org"
+  "api_base": "https://api.telegram.org",
+  "question_mode": "answer",
+  "question_wait_seconds": 180
 }

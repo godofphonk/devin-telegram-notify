@@ -176,6 +176,7 @@ def s4_hook():
         env.run("notify.py", input_text=json.dumps({"session_id": "alpha", "last_assistant_message": "текст"}), mock_url=mock.url, cwd=wdir)
         check("blacklist молчит", len(mock.by_method("sendMessage")) == 0)
 
+
         # пустой stdin / мусор — не падает
         r2 = env.run("notify.py", input_text="", mock_url=mock.url, cwd=wdir)
         r3 = env.run("notify.py", input_text="не json", mock_url=mock.url, cwd=wdir)
@@ -694,6 +695,272 @@ def s13_install_refresh():
 
 # ---------- S14: битый config.json — деградация без потерь ----------
 
+def s15_questions():
+    section("S15: вопросы агента — перехват и ответы из Telegram")
+    env = IsolatedEnv()
+    mock = MockTelegram().start()
+    try:
+        env.create_db()
+        wdir = os.path.join(env.root, "proj")
+        os.makedirs(wdir, exist_ok=True)
+        env.add_session("qsess", "Кью", wdir)
+        cfg = base_config(mock)
+        cfg["question_mode"] = "answer"
+        cfg["question_wait_seconds"] = 25
+        env.write_app_config(cfg)
+        proc = env.spawn("watch.py", mock_url=mock.url)
+        time.sleep(3)
+        check("вотчер жив", proc.poll() is None)
+        # heartbeat нужен хуку — появляется после первого цикла
+        hb = os.path.join(env.appdata, "devin-telegram-notify", ".watch-heartbeat")
+        deadline = time.time() + 8
+        while time.time() < deadline and not os.path.exists(hb):
+            time.sleep(0.3)
+        check("heartbeat написан", os.path.exists(hb))
+
+        questions_payload = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "ask_user_question",
+            "session_id": "qsess",
+            "tool_input": {"questions": [
+                {"question": "Кофе или чай?", "header": "Напиток",
+                 "options": [{"label": "Кофе", "description": "чёрный"},
+                              {"label": "Чай", "description": "зелёный"}]},
+                {"question": "С сахаром?", "header": "Детали",
+                 "options": [{"label": "Да", "description": ""}, {"label": "Нет", "description": ""}]},
+            ]},
+        }
+
+        def run_hook(payload):
+            """Запуск question_hook.py как сделал бы Devin — процесс блокируется до ответа."""
+            p = subprocess.Popen(
+                [sys.executable, os.path.join(env.repo, "question_hook.py")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env.env(mock.url), cwd=env.repo,
+            )
+            p.stdin.write(json.dumps(payload).encode("utf-8"))
+            p.stdin.close()
+            return p
+
+        # --- сценарий 1: полный answer-флоу, кнопка + free-text ---
+        mock.clear()
+        p = run_hook(questions_payload)
+        deadline = time.time() + 10
+        sent = None
+        while time.time() < deadline:
+            for m in mock.by_method("sendMessage"):
+                if "Кофе или чай" in (m["params"].get("text") or ""):
+                    sent = m["params"]
+                    break
+            if sent:
+                break
+            time.sleep(0.3)
+        check("вопрос переслан в telegram", sent is not None)
+        kb = (sent or {}).get("reply_markup") or {}
+        cbs = [b["callback_data"] for row in kb.get("inline_keyboard", []) for b in row]
+        check("кнопки вариантов есть", any(c.startswith("qa:") for c in cbs), cbs)
+        check("хук ждёт ответа", p.poll() is None)
+
+        coffee_cb = next((c for c in cbs if c.startswith("qa:") and c.endswith(":0:0")), None)
+        if coffee_cb:
+            mock.inject_callback(coffee_cb)
+        deadline = time.time() + 8
+        q2_shown = False
+        while time.time() < deadline:
+            ed = mock.by_method("editMessageText")
+            if ed and "С сахаром" in (ed[-1]["params"].get("text") or ""):
+                q2_shown = True
+                break
+            time.sleep(0.3)
+        check("второй вопрос показан после первого ответа", q2_shown)
+
+        # в клавиатуре второго вопроса должна быть кнопка «✏️ Ответить сообщением»
+        ed = mock.by_method("editMessageText")
+        kb2 = ((ed[-1]["params"].get("reply_markup") or {}) if ed else {})
+        cbs2 = [b["callback_data"] for row in kb2.get("inline_keyboard", []) for b in row]
+        qf_cb = next((c for c in cbs2 if c.startswith("qf:")), None)
+        check("кнопка «ответить сообщением» есть", qf_cb is not None, cbs2)
+
+        # регрессия UX: случайное сообщение БЕЗ армирования не должно проглатываться
+        mock.inject_message("случайный текст не ответ")
+        time.sleep(2.5)
+        not_captured = p.poll() is None
+        check("неармированный текст не проглатывается", not_captured)
+        # и ни один edit не должен содержать этот текст как ответ — финализации нет
+        finals = [m for m in mock.by_method("editMessageText")
+                  if "переданы" in (m["params"].get("text") or "")]
+        check("финализации не произошло", not finals)
+
+        # тап по «✏️ Ответить сообщением» — армирование
+        if qf_cb:
+            mock.inject_callback(qf_cb)
+        deadline = time.time() + 6
+        armed = False
+        while time.time() < deadline:
+            ed = mock.by_method("editMessageText")
+            if ed and "следующим сообщением" in (ed[-1]["params"].get("text") or ""):
+                armed = True
+                break
+            time.sleep(0.3)
+        check("армирование меняет подсказку", armed)
+        # кнопка qf при армировании скрывается
+        if ed:
+            kb3 = (ed[-1]["params"].get("reply_markup") or {})
+            cbs3 = [b["callback_data"] for row in kb3.get("inline_keyboard", []) for b in row]
+            check("qf скрыта при армировании", not any(c.startswith("qf:") for c in cbs3), cbs3)
+
+        # теперь free-text сообщение — принимается как ответ
+        mock.inject_message("без сахара, спасибо")
+        try:
+            out, err = p.communicate(timeout=12)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = b"", b""
+        out_s = (out or b"").decode("utf-8", "replace")
+        check("хук завершился после ответов", p.poll() is not None)
+        decision = None
+        try:
+            lines = [l for l in out_s.strip().splitlines() if l.strip()]
+            decision = json.loads(lines[-1]) if lines else None
+        except Exception:
+            pass
+        check("stdout — decision block", bool(decision) and decision.get("decision") == "block", out_s[:200])
+        reason = (decision or {}).get("reason") or ""
+        check("reason содержит Кофе", "Кофе" in reason, reason[:200])
+        check("reason содержит free-text", "без сахара" in reason, reason[:200])
+        check("reason запрещает переспрашивать", "переспрашив" in reason.lower())
+
+        # финализированное сообщение — сводка ответов, а не голая плашка
+        deadline = time.time() + 6
+        summary = None
+        while time.time() < deadline:
+            for m in mock.by_method("editMessageText"):
+                t = m["params"].get("text") or ""
+                if "переданы" in t and "Кофе" in t:
+                    summary = t
+                    break
+            if summary:
+                break
+            time.sleep(0.3)
+        check("финал — сводка с ответами", bool(summary), (summary or "")[:150])
+        if summary:
+            check("сводка содержит free-text ответ", "без сахара" in summary, summary[:200])
+            check("сводка содержит текст вопроса", "Кофе или чай" in summary, summary[:200])
+
+        # --- сценарий 1.5: multi_select — тоглы + Готово ---
+        mock.clear()
+        ms_payload = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "ask_user_question",
+            "session_id": "qsess",
+            "tool_input": {"questions": [
+                {"question": "Что добавить?", "header": "Ингредиенты", "multi_select": True,
+                 "options": [{"label": "Молоко", "description": ""},
+                              {"label": "Сахар", "description": ""},
+                              {"label": "Корица", "description": ""}]},
+            ]},
+        }
+        pms = run_hook(ms_payload)
+        deadline = time.time() + 10
+        qt_cbs = []
+        while time.time() < deadline:
+            for m in mock.by_method("sendMessage"):
+                if "Что добавить" in (m["params"].get("text") or ""):
+                    kb3 = (m["params"].get("reply_markup") or {})
+                    qt_cbs = [b["callback_data"] for row in kb3.get("inline_keyboard", []) for b in row]
+            if qt_cbs:
+                break
+            time.sleep(0.3)
+        check("multi: кнопки-тоглы есть", any(c.startswith("qt:") for c in qt_cbs), qt_cbs)
+        check("multi: кнопка Готово есть", any(c.startswith("qd:") for c in qt_cbs), qt_cbs)
+        # тогаем Молоко (0) и Корица (2), затем Готово
+        t0c = next((c for c in qt_cbs if c.endswith(":0:0")), None)
+        t2c = next((c for c in qt_cbs if c.endswith(":0:2")), None)
+        done = next((c for c in qt_cbs if c.startswith("qd:")), None)
+        if t0c:
+            mock.inject_callback(t0c)
+            time.sleep(1.5)
+        if t2c:
+            mock.inject_callback(t2c)
+            time.sleep(1.5)
+        if done:
+            mock.inject_callback(done)
+        try:
+            outms, _ = pms.communicate(timeout=12)
+        except subprocess.TimeoutExpired:
+            pms.kill()
+            outms = b""
+        outms_s = (outms or b"").decode("utf-8", "replace")
+        check("multi: хук завершился", pms.poll() is not None)
+        check("multi: Молоко в reason", "Молоко" in outms_s, outms_s[:150])
+        check("multi: Корица в reason", "Корица" in outms_s, outms_s[:150])
+        check("multi: Сахара нет в reason", "Сахар" not in outms_s, outms_s[:150])
+
+        # --- сценарий 2: таймаут — хук отпускает в нативный UI ---
+        p2 = run_hook(questions_payload)
+        t0 = time.time()
+        out2, _ = p2.communicate(timeout=40)
+        waited = time.time() - t0
+        check("таймаут: хук вышел сам", p2.poll() is not None)
+        check("таймаут: ждал примерно wait_seconds", 20 < waited < 35, round(waited, 1))
+        check("таймаут: stdout пуст (нет block)", not (out2 or b"").strip())
+
+        # --- сценарий 3: «отвечу в приложении» — быстрый выход ---
+        mock.clear()
+        p3 = run_hook(questions_payload)
+        deadline = time.time() + 8
+        qn_cb = None
+        while time.time() < deadline:
+            for m in mock.by_method("sendMessage"):
+                kb2 = (m["params"].get("reply_markup") or {})
+                for row in kb2.get("inline_keyboard", []):
+                    for b in row:
+                        if b["callback_data"].startswith("qn:"):
+                            qn_cb = b["callback_data"]
+            if qn_cb:
+                break
+            time.sleep(0.3)
+        if qn_cb:
+            mock.inject_callback(qn_cb)
+        out3, _ = p3.communicate(timeout=12)
+        check("native: хук отпустил быстро", p3.poll() is not None)
+        check("native: без block", not (out3 or b"").strip())
+
+        # --- сценарий 4: notify-режим — хук не блокирует вообще ---
+        cfg2 = env.app_config()
+        cfg2["question_mode"] = "notify"
+        env.write_app_config(cfg2)
+        p4 = run_hook(questions_payload)
+        out4, _ = p4.communicate(timeout=8)
+        check("notify: мгновенный выход", p4.poll() is not None)
+        check("notify: без block", not (out4 or b"").strip())
+        deadline = time.time() + 8
+        note_shown = False
+        while time.time() < deadline:
+            for m in mock.by_method("sendMessage"):
+                if "это уведомление" in (m["params"].get("text") or ""):
+                    note_shown = True
+            if note_shown:
+                break
+            time.sleep(0.3)
+        check("notify: текст-плашка в telegram", note_shown)
+
+        # --- сценарий 5: мёртвый watcher — хук не держит вопрос ---
+        cfg3 = env.app_config()
+        cfg3["question_mode"] = "answer"
+        env.write_app_config(cfg3)
+        try:
+            os.remove(hb)
+        except OSError:
+            pass
+        p5 = run_hook(questions_payload)
+        out5, _ = p5.communicate(timeout=8)
+        check("dead watcher: мгновенный fallback", p5.poll() is not None and not (out5 or b"").strip())
+    finally:
+        env.cleanup()
+        mock.stop()
+
+
 def s14_corrupt_config():
     section("S14: битый config.json — процессы живы, токен не затирается")
     env = IsolatedEnv()
@@ -776,7 +1043,7 @@ def main():
         s1_install, s2_wizard_manual, s3_wizard_autocapture, s4_hook,
         s5_watcher, s6_panel, s7_modes, s8_uninstall_migration, s9_network_failure,
         s10_antispam_retry, s11_cf_tog_stability, s12_edit_fallback,
-        s13_install_refresh, s14_corrupt_config,
+        s13_install_refresh, s15_questions, s14_corrupt_config,
     ]
     failed_scenarios = []
     for sc in scenarios:

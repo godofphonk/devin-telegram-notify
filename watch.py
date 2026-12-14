@@ -24,6 +24,181 @@ MAX_KEYS_PER_SESSION = 50
 MAX_SESSIONS_IN_STATE = 100
 MAX_KNOWN_CHATS = 25   # реестр чатов для панели фильтра, самые свежие
 
+QUESTIONS_DIR = os.path.join(notify.DATA_DIR, "questions")
+QUESTION_EXPIRE_MARGIN = 90     # сообщение помечается просроченным после wait+margin
+QUESTION_FILES_TTL = 24 * 3600  # файлы вопросов живут не дольше суток
+
+
+def question_path(qid):
+    return os.path.join(QUESTIONS_DIR, qid + ".json")
+
+
+def read_question_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def write_question_file(path, rec):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:
+        notify.log("question write error: {}".format(e))
+
+
+def write_answer_file(qid, obj):
+    path = os.path.join(QUESTIONS_DIR, qid + ".answer.json")
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:
+        notify.log("answer write error: {}".format(e))
+
+
+def question_project_label(con, rec):
+    sid = rec.get("session_id")
+    if not sid or con is None:
+        return ""
+    try:
+        row = con.execute(
+            "SELECT title, working_directory FROM sessions WHERE id=?", (sid,)
+        ).fetchone()
+    except Exception:
+        row = None
+    if not row:
+        return ""
+    title, wdir = row
+    name = os.path.basename((wdir or "").rstrip("\\/")) or ""
+    # как в уведомлениях о завершении: чат — первичная идентификация для юзера,
+    # иначе при нескольких сессиях одного проекта вопрос неотличим
+    parts = []
+    if title:
+        parts.append("Чат: {}".format(title))
+    if name:
+        parts.append("Проект: {}".format(name))
+    return "\n".join(parts) or "Сессия: {}".format(sid)
+
+
+def find_active_question():
+    """Самый свежий отправленный вопрос, который ещё ждёт ответов —
+    для маршрутизации free-text ответов."""
+    if not os.path.isdir(QUESTIONS_DIR):
+        return None, None
+    best = None
+    try:
+        names = os.listdir(QUESTIONS_DIR)
+    except OSError:
+        return None, None
+    for name in names:
+        if not name.endswith(".json") or name.endswith(".answer.json") or name.endswith(".tmp"):
+            continue
+        path = os.path.join(QUESTIONS_DIR, name)
+        rec = read_question_file(path)
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status") != "sent" or rec.get("mode") == "notify":
+            continue
+        total = len(rec.get("questions") or [])
+        if int(rec.get("current_q") or 0) >= total:
+            continue
+        if best is None or float(rec.get("ts") or 0) > float(best[1].get("ts") or 0):
+            best = (path, rec)
+    return best if best else (None, None)
+
+
+def scan_questions(cfg):
+    """Подхват новых question-файлов, протухание старых, уборка.
+
+    Хук пишет status=pending; мы пересылаем в Telegram и помечаем sent.
+    Ответы юзера пишутся в тот же файл обработчиком колбэков."""
+    if not os.path.isdir(QUESTIONS_DIR):
+        return
+    con = notify.open_sessions_db(cfg)
+    now = time.time()
+    wait_s = max(30, int(cfg.get("question_wait_seconds", 180) or 180))
+    try:
+        names = os.listdir(QUESTIONS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json") or name.endswith(".answer.json") or name.endswith(".tmp"):
+            continue
+        path = os.path.join(QUESTIONS_DIR, name)
+        rec = read_question_file(path)
+        if not isinstance(rec, dict) or not rec.get("qid"):
+            continue
+        qid = rec["qid"]
+        status = rec.get("status")
+        age = now - float(rec.get("ts") or now)
+
+        # новый вопрос от хука — переслать в Telegram
+        if status == "pending":
+            label = question_project_label(con, rec)
+            rec["_label"] = label
+            text = notify.question_msg_text(cfg, rec, label)
+            kb = notify.question_keyboard(cfg, rec)
+            params = {"chat_id": cfg.get("chat_id", ""), "text": text}
+            if kb:
+                params["reply_markup"] = kb
+            resp = notify.api_call(cfg, "sendMessage", params)
+            if resp and resp.get("ok"):
+                rec["status"] = "sent"
+                rec["message_id"] = (resp.get("result") or {}).get("message_id")
+                notify.log("question {} → telegram (mid {})".format(qid, rec["message_id"]))
+            else:
+                rec["send_failures"] = int(rec.get("send_failures") or 0) + 1
+            write_question_file(path, rec)
+            continue
+
+        # протухание: хук уже не ждёт — пометить сообщение. Отсчёт от последней
+        # активности юзера, иначе флоу умирал посреди ответов
+        act = max(float(rec.get("ts") or now), float(rec.get("act_ts") or 0))
+        if status == "sent" and now - act > wait_s + QUESTION_EXPIRE_MARGIN:
+            if rec.get("message_id") and rec.get("mode") != "notify":
+                edit_message(cfg, cfg.get("chat_id", ""), rec["message_id"],
+                             notify.tr(cfg, "q_expired"), {"inline_keyboard": []})
+            rec["status"] = "expired"
+            write_question_file(path, rec)
+            continue
+
+        # хук отпустил вопрос по таймауту — сообщение обязано перестать
+        # выглядеть живым, иначе юзер тапает мёртвые кнопки в никуда
+        if status == "timeout" and not rec.get("_finalized"):
+            if rec.get("message_id") and rec.get("mode") != "notify":
+                edit_message(cfg, cfg.get("chat_id", ""), rec["message_id"],
+                             notify.tr(cfg, "q_expired"), {"inline_keyboard": []})
+            rec["_finalized"] = True
+            write_question_file(path, rec)
+            continue
+
+        # ответ потреблён — финализировать сообщение однажды. Хук question-файл
+        # не переписывает, поэтому ориентируемся на сам answer-файл, а не на
+        # статус consumed (его ставит обработчик колбэков — race безопасен)
+        ans_exists = os.path.exists(os.path.join(QUESTIONS_DIR, qid + ".answer.json"))
+        if status in ("sent", "consumed") and ans_exists and not rec.get("_finalized"):
+            if rec.get("message_id") and rec.get("mode") != "notify":
+                edit_message(cfg, cfg.get("chat_id", ""), rec["message_id"],
+                             notify.question_summary_text(cfg, rec, rec.get("_label") or ""),
+                             {"inline_keyboard": []})
+            rec["_finalized"] = True
+            write_question_file(path, rec)
+            continue
+
+        # уборка старых файлов
+        if age > QUESTION_FILES_TTL:
+            for suffix in (".json", ".answer.json"):
+                try:
+                    os.remove(os.path.join(QUESTIONS_DIR, qid + suffix))
+                except OSError:
+                    pass
+
 
 def load_watch_state():
     try:
@@ -243,12 +418,17 @@ def edit_message(cfg, chat, message_id, text, markup):
     """Правит сообщение панели. False — если сообщение недоступно для правки
     (удалено пользователем и т.п.): вызывающий в этом случае шлёт панель заново.
     Сетевые сбои и «not modified» считаются не требующими пересылки."""
-    resp = notify.api_call(cfg, "editMessageText", {
+    params = {
         "chat_id": chat,
         "message_id": message_id,
         "text": text,
-        "reply_markup": markup,
-    })
+    }
+    # None нельзя передавать как есть: urlencode превращает его в строку "None",
+    # и Telegram отвечает 400 «can't parse reply keyboard markup». Снятие
+    # клавиатуры — это пустой {"inline_keyboard": []}, а не None
+    if markup is not None:
+        params["reply_markup"] = markup
+    resp = notify.api_call(cfg, "editMessageText", params)
     if resp is None or resp.get("ok"):
         return True
     desc = resp.get("description") or ""
@@ -370,6 +550,135 @@ def handle_update(cfg, upd, state):
                 answer()
             return
 
+        # ---- колбэки вопросов агента (qa/qt/qd/qn/qf) ----
+        if data.startswith(("qa:", "qt:", "qd:", "qn:", "qf:")) and len(data) > 4:
+            parts = data.split(":")
+            verb = parts[0]
+            qid = parts[1]
+            path = question_path(qid)
+            rec = read_question_file(path)
+            if not isinstance(rec, dict):
+                answer()  # устаревшая/неизвестная кнопка — молча глушим спиннер
+                return
+            qs = rec.get("questions") or []
+            total = len(qs)
+            cur_i = int(rec.get("current_q") or 0)
+            answers = rec.setdefault("answers", {})
+
+            def finalize_native():
+                write_answer_file(qid, {"status": "native"})
+                if rec.get("message_id"):
+                    edit_message(cfg, chat, rec["message_id"], notify.tr(cfg, "q_native_btn"), {"inline_keyboard": []})
+
+            def finalize_answered():
+                # файл для хука: answers в формате списка по индексам
+                out = []
+                for i in range(total):
+                    ent = (answers.get(str(i)) or {})
+                    out.append({
+                        "question_index": i,
+                        "selected": ent.get("selected") or [],
+                        "custom_text": ent.get("custom_text") or "",
+                    })
+                write_answer_file(qid, {"status": "answered", "answers": out})
+                rec["status"] = "consumed"  # хук подхватит; scan финализирует сообщение
+                write_question_file(path, rec)
+                if rec.get("message_id"):
+                    edit_message(cfg, chat, rec["message_id"],
+                             notify.question_summary_text(cfg, rec, rec.get("_label") or ""),
+                             {"inline_keyboard": []})
+
+            def rerender():
+                if rec.get("message_id"):
+                    edit_message(cfg, chat, rec["message_id"],
+                                 notify.question_msg_text(cur, rec, rec.get("_label") or ""),
+                                 notify.question_keyboard(cur, rec))
+
+            if rec.get("status") != "sent":
+                answer()  # уже consumed/expired — поздно
+                return
+            rec["act_ts"] = time.time()
+
+            if verb == "qn":
+                answer(notify.tr(cfg, "fb_q_native"))
+                rec["status"] = "native"
+                write_question_file(path, rec)
+                finalize_native()
+                return
+
+            if cur_i >= total:
+                answer()
+                return
+            q = qs[cur_i]
+
+            if verb == "qf":
+                # активация текстового ввода — только по явному тапу, иначе
+                # интуитивно непонятно куда писать, а случайные сообщения
+                # юзера проглатывались бы как ответы
+                rec["awaiting_text"] = cur_i
+                write_question_file(path, rec)
+                answer(notify.tr(cfg, "fb_q_armed"))
+                rerender()
+                return
+
+            if verb == "qa":
+                try:
+                    oi = int(parts[3])
+                    opt = (q.get("options") or [])[oi]
+                except Exception:
+                    answer()
+                    return
+                answers[str(cur_i)] = {"selected": [opt.get("label") or ""], "custom_text": ""}
+                rec.pop("awaiting_text", None)
+                rec["current_q"] = cur_i + 1
+                write_question_file(path, rec)
+                if rec["current_q"] >= total:
+                    answer(notify.tr(cfg, "fb_q_done"))
+                    finalize_answered()
+                else:
+                    answer(notify.tr(cfg, "fb_q_got").format(rec["current_q"], total))
+                    rerender()
+                return
+
+            if verb == "qt":
+                try:
+                    qi2, oi = int(parts[2]), int(parts[3])
+                except Exception:
+                    answer()
+                    return
+                if qi2 != cur_i:
+                    answer()
+                    return
+                buf = rec.setdefault("sel_buf", {}).setdefault(str(cur_i), [])
+                if oi in buf:
+                    buf.remove(oi)
+                else:
+                    buf.append(oi)
+                write_question_file(path, rec)
+                answer()
+                rerender()
+                return
+
+            if verb == "qd":
+                buf = (rec.get("sel_buf") or {}).get(str(cur_i)) or []
+                labels = []
+                opts = q.get("options") or []
+                for oi in sorted(buf):
+                    if 0 <= oi < len(opts):
+                        labels.append(opts[oi].get("label") or "")
+                answers[str(cur_i)] = {"selected": labels, "custom_text": ""}
+                rec["sel_buf"].pop(str(cur_i), None) if rec.get("sel_buf") else None
+                rec.pop("awaiting_text", None)
+                rec["current_q"] = cur_i + 1
+                write_question_file(path, rec)
+                if rec["current_q"] >= total:
+                    answer(notify.tr(cfg, "fb_q_done"))
+                    finalize_answered()
+                else:
+                    answer(notify.tr(cfg, "fb_q_got").format(rec["current_q"], total))
+                    rerender()
+                return
+
         keymap = {
             "mode_status": ("answer_mode", "status_only"),
             "mode_preview": ("answer_mode", "preview"),
@@ -424,6 +733,44 @@ def handle_update(cfg, upd, state):
         btn_labels = {norm(notify.SETTINGS_STRINGS[l]["settings_btn"]) for l in notify.SETTINGS_STRINGS}
         if raw.lower().startswith(("/settings", "/start")) or norm(raw) in btn_labels:
             send_settings_panel(cfg)
+            return
+        # free-text ответ на активный вопрос агента — только если юзер явно
+        # активировал ввод кнопкой «✏️ Ответить сообщением»: иначе интуитивно
+        # непонятно куда писать, а случайные сообщения проглатывались бы
+        if raw and not raw.startswith("/"):
+            qpath, rec = find_active_question()
+            if rec is not None and rec.get("awaiting_text") is not None:
+                cur_i = int(rec.get("current_q") or 0)
+                answers = rec.setdefault("answers", {})
+                ent = answers.setdefault(str(cur_i), {"selected": [], "custom_text": ""})
+                ent["custom_text"] = raw
+                ent.setdefault("selected", [])
+                rec.pop("awaiting_text", None)
+                rec["act_ts"] = time.time()
+                total = len(rec.get("questions") or [])
+                rec["current_q"] = cur_i + 1
+                write_question_file(qpath, rec)
+                if rec["current_q"] >= total:
+                    out = []
+                    for i in range(total):
+                        e = (answers.get(str(i)) or {})
+                        out.append({
+                            "question_index": i,
+                            "selected": e.get("selected") or [],
+                            "custom_text": e.get("custom_text") or "",
+                        })
+                    write_answer_file(rec["qid"], {"status": "answered", "answers": out})
+                    rec["status"] = "consumed"
+                    write_question_file(qpath, rec)
+                    if rec.get("message_id"):
+                        edit_message(cfg, chat, rec["message_id"],
+                             notify.question_summary_text(cfg, rec, rec.get("_label") or ""),
+                             {"inline_keyboard": []})
+                else:
+                    if rec.get("message_id"):
+                        edit_message(cfg, chat, rec["message_id"],
+                                     notify.question_msg_text(cfg, rec, rec.get("_label") or ""),
+                                     notify.question_keyboard(cfg, rec))
 
 
 def setup_bot_menu(state):
@@ -518,9 +865,16 @@ def main():
             interval = max(1, int(cfg.get("watch_interval_seconds", 3) or 3))
             quiet = max(0, int(cfg.get("watch_quiet_seconds", 3) or 3))
             lookback_h = float(cfg.get("watch_lookback_hours", 24) or 24)
+            # heartbeat — хук вопросов по нему судит, жив ли демон
+            try:
+                with open(os.path.join(notify.DATA_DIR, ".watch-heartbeat"), "w") as f:
+                    f.write(str(time.time()))
+            except Exception:
+                pass
             if cfg.get("enabled", True) and cfg.get("watch_enabled", True):
                 cycle(cfg, state, quiet, lookback_h, seed=seed_pending)
                 seed_pending = False
+                scan_questions(cfg)
                 save_watch_state(state)
         except Exception as e:
             notify.log("watch cycle error: {}".format(e))

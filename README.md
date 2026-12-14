@@ -136,6 +136,19 @@ A persistent **⚙️ Settings** reply-keyboard button is pinned below the chat 
 
 Taps are applied instantly and persisted to `config.json`. The panel is served by the watcher daemon (`watch.py`), so it requires the watcher to be running; notifications themselves keep working either way. Only the configured `chat_id` can operate the panel — button taps and commands from anyone else are ignored.
 
+## Agent questions in Telegram (answer from your phone)
+
+When the agent uses the `ask_user_question` tool, a `PreToolUse` hook intercepts it **before the question UI appears** and forwards the full question — text, options, multiple questions at once — to Telegram with inline buttons. You can answer right from your phone: tap options, use multi-select toggles, or type a custom answer — tap «✏️ Answer with a message» first, then type it as a plain chat message (the button makes it explicit where the text goes, so random chat messages are never swallowed as answers). Every answer you give extends the wait deadline, so multi-question flows don't expire while you're mid-flow.
+
+How it works: the hook writes the question to a file and waits; the watcher (which owns the Telegram connection — two pollers on one bot are impossible) renders it in your chat and records your taps; once every question is answered the hook unblocks and the agent receives your answers through the hook's `decision`/`reason` channel — the documented mechanism that shows the block reason to the agent. If you don't answer in time, or the watcher is down, or Telegram is unreachable, the hook releases the question and it appears in the Devin app exactly as usual — nothing ever gets stuck.
+
+| Key | Meaning |
+|---|---|
+| `question_mode` | `"answer"` (default) — full answering from Telegram; `"notify"` — notification only, answer in the app; `"off"` — feature disabled |
+| `question_wait_seconds` | How long the question waits for a Telegram answer before falling back to the app UI, default `180` |
+
+While the hook waits, the question is not yet visible in the app — the fallback timer is the worst-case delay. The "✋ I'll answer in the app" button under every question releases it instantly instead.
+
 ## Disabling
 
 - Temporarily: set `"enabled": false` in `config.json`.

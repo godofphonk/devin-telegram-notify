@@ -27,8 +27,12 @@ SCRIPTS = {
     # Stop=60: в режиме ответа файлом хук делает до двух вызовов Telegram
     # (сообщение + документ, внутренние таймауты 15+30) — на медленной сети
     # 15 секунд не хватало, и Devin убивал хук посреди отправки уведомления
-    "Stop": ("notify.py", 60),
-    "SessionStart": ("ensure_watcher.py", 10),
+    # формат: event -> (script, timeout, matcher|None)
+    "Stop": ("notify.py", 60, None),
+    "SessionStart": ("ensure_watcher.py", 10, None),
+    # перехват вопросов агента: внутри ждём ответа из Telegram до
+    # question_wait_seconds (дефолт 180) — timeout хука с запасом
+    "PreToolUse": ("question_hook.py", 240, "^ask_user_question$"),
 }
 
 
@@ -65,7 +69,7 @@ def merge_hooks(cfg):
     """Добавляет наши хуки в конфиг, не дублируя. Возвращает список изменений."""
     hooks = cfg.setdefault("hooks", {})
     changes = []
-    for event, (script, timeout) in SCRIPTS.items():
+    for event, (script, timeout, matcher) in SCRIPTS.items():
         cmd = hook_command(script)
         entries = hooks.setdefault(event, [])
         # дедупликация по абсолютному пути скрипта (совпадение по голому имени
@@ -79,6 +83,8 @@ def merge_hooks(cfg):
                 present = True
                 # после апгрейда команда или timeout могли устареть — обновляем,
                 # иначе старые установки навсегда остаются на первых версиях
+                if matcher and entry.get("matcher") != matcher:
+                    entry["matcher"] = matcher
                 if h.get("command") != cmd or h.get("timeout") != timeout:
                     h["command"] = cmd
                     h["timeout"] = timeout
@@ -86,7 +92,10 @@ def merge_hooks(cfg):
                     if tag not in changes:
                         changes.append(tag)
         if not present:
-            entries.append({"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]})
+            entry = {"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}
+            if matcher:
+                entry["matcher"] = matcher
+            entries.append(entry)
             changes.append("{} -> {}".format(event, script))
     return changes
 

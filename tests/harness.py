@@ -21,6 +21,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # файлы продукта, которые копируются в «клон» на чистой машине
 PRODUCT_FILES = [
     "notify.py", "watch.py", "ensure_watcher.py", "install.py", "uninstall.py",
+    "question_hook.py",
     "setup_wizard.py", "setup_chat_id.py", "hooks.json", "config.example.json",
     "install-autostart.ps1",
 ]
