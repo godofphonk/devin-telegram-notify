@@ -405,7 +405,7 @@ SETTINGS_STRINGS = {
         "on": "вкл", "off": "выкл",
         "warn": "⚠️ В ответах могут быть код, пути и секреты — Telegram не шифрует чаты end-to-end.",
         "settings_btn": "⚙️ Настройки",
-        "menu_hint": "Кнопка ⚙️ закреплена под полем ввода — настройки всегда в одном тапе. Команда: /settings",
+        "menu_hint": "💬 Чаты — просмотр и управление сессиями, ⚙️ — настройки. Закреплены под полем ввода. Команды: /chats /settings",
         "truncated": "\n\n…(обрезано: не влезло в сообщение)",
         "more": "\n…(+{} симв.)",
         "chats_btn": "🔕 Чаты ›",
@@ -451,6 +451,7 @@ SETTINGS_STRINGS = {
         "state_mm_pc": "Режим: 💻 ПК — в Telegram тишина, всё в приложении",
         "fb_mm_mobile": "📱 Мобильный режим — уведомления и вопросы в Telegram",
         "fb_mm_pc": "💻 Режим ПК — Telegram молчит, отвечай в приложении",
+        "chats_open_btn": "💬 Чаты",
     },
     "en": {
         "panel": "⚙️ Notification settings",
@@ -469,7 +470,7 @@ SETTINGS_STRINGS = {
         "on": "on", "off": "off",
         "warn": "⚠️ Answers may contain code, paths and secrets — Telegram chats are not end-to-end encrypted.",
         "settings_btn": "⚙️ Settings",
-        "menu_hint": "The ⚙️ button is pinned below the input field — settings are always one tap away. Command: /settings",
+        "menu_hint": "💬 Chats — browse and control sessions, ⚙️ — settings. Pinned below the input field. Commands: /chats /settings",
         "truncated": "\n\n…(truncated: didn't fit in the message)",
         "more": "\n…(+{} chars)",
         "chats_btn": "🔕 Chats ›",
@@ -515,6 +516,7 @@ SETTINGS_STRINGS = {
         "state_mm_pc": "Mode: 💻 PC — Telegram stays silent, answer in the app",
         "fb_mm_mobile": "📱 Mobile mode — notifications and questions in Telegram",
         "fb_mm_pc": "💻 PC mode — Telegram silent, answer in the app",
+        "chats_open_btn": "💬 Chats",
     },
 }
 
@@ -760,7 +762,8 @@ def menu_keyboard(cfg):
     Отдельная всегда-доступная кнопка — вместо inline-кнопок под каждым
     уведомлением. Нажатие приходит обычным сообщением с текстом кнопки.
     """
-    return {"keyboard": [[{"text": tr(cfg, "settings_btn")}]], "resize_keyboard": True}
+    return {"keyboard": [[{"text": tr(cfg, "chats_open_btn")},
+                          {"text": tr(cfg, "settings_btn")}]], "resize_keyboard": True}
 
 
 def save_config_keys(updates):
@@ -784,7 +787,17 @@ def save_config_keys(updates):
 MAX_TG_MESSAGE = 4096
 
 
-def send_notification(cfg, chat_name, project_dir, answer_text=None):
+def open_chat_markup(cfg, session_id):
+    """Inline-кнопка «💬 открыть чат» под уведомлением — в один тап переносит
+    в чат-управление. callback обрабатывает watcher (chat_control), поэтому
+    кнопка работает и на уведомлениях, отправленных одноразовым хуком."""
+    if not session_id:
+        return None
+    label = "💬 Открыть чат" if cfg.get("message_lang") != "en" else "💬 Open chat"
+    return {"inline_keyboard": [[{"text": label, "callback_data": "cc:c:{}".format(session_id)}]]}
+
+
+def send_notification(cfg, chat_name, project_dir, answer_text=None, session_id=None):
     """Полное уведомление: базовое сообщение + ответ агента согласно answer_mode.
 
     status_only — только факт завершения; preview — первые preview_chars
@@ -795,12 +808,13 @@ def send_notification(cfg, chat_name, project_dir, answer_text=None):
     base = format_message(cfg, chat_name, project_dir)
     answer = (answer_text or "").strip()
     mode = get_answer_mode(cfg)
+    markup = open_chat_markup(cfg, session_id)
 
     if answer and cfg.get("redact_secrets", True):
         answer = redact(answer)
 
     if not answer or mode == "status_only":
-        return send_telegram(cfg, base)
+        return send_telegram(cfg, base, reply_markup=markup)
 
     if mode == "preview":
         n = int(cfg.get("preview_chars", DEFAULT_PREVIEW_CHARS) or DEFAULT_PREVIEW_CHARS)
@@ -809,7 +823,7 @@ def send_notification(cfg, chat_name, project_dir, answer_text=None):
         budget = MAX_TG_MESSAGE - len(base) - 2
         if len(answer) > budget:
             answer = answer[:budget]
-        return send_telegram(cfg, base + "\n\n" + answer)
+        return send_telegram(cfg, base + "\n\n" + answer, reply_markup=markup)
 
     # full_text
     fmt = cfg.get("answer_format", "file")
@@ -817,9 +831,9 @@ def send_notification(cfg, chat_name, project_dir, answer_text=None):
         budget = MAX_TG_MESSAGE - len(base) - 2
         if len(answer) > budget:
             answer = answer[: max(0, budget - len(tr(cfg, "truncated")))] + tr(cfg, "truncated")
-        return send_telegram(cfg, base + "\n\n" + answer)
+        return send_telegram(cfg, base + "\n\n" + answer, reply_markup=markup)
 
-    ok = send_telegram(cfg, base)
+    ok = send_telegram(cfg, base, reply_markup=markup)
     if ok:
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         send_document(cfg, answer, "devin-answer-{}.txt".format(ts))
@@ -1030,7 +1044,7 @@ def main():
         log("answer is compaction summary — sending status only")
         answer_text = None
 
-    if send_notification(cfg, chat_name, project_dir, answer_text):
+    if send_notification(cfg, chat_name, project_dir, answer_text, session_id=session_id):
         antispam_mark(session_id)
         log("sent: чат {!r} проект {}".format(chat_name, project_dir))
 

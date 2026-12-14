@@ -16,6 +16,12 @@ import time
 
 import notify
 
+try:
+    import chat_control
+except Exception as _cc_import_err:
+    chat_control = None
+    notify.log("chat_control недоступен ({}), чаты отключены".format(_cc_import_err))
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WATCH_STATE_PATH = os.path.join(notify.DATA_DIR, ".watch-state.json")
 
@@ -356,7 +362,7 @@ def cycle(cfg, state, quiet, lookback_h, seed):
                 entry["keys"].append(pend["key"])
                 entry["pending"] = None
                 continue
-            if notify.send_notification(cfg, chat_name, wdir or "?", pend.get("text")):
+            if notify.send_notification(cfg, chat_name, wdir or "?", pend.get("text"), session_id=sid):
                 notify.antispam_mark(sid)
                 notify.log("watch sent: чат {!r} проект {}".format(chat_name, wdir))
                 entry["keys"].append(pend["key"])
@@ -466,6 +472,15 @@ def toggle_chat_in_filter(cur, ch):
 
 def handle_update(cfg, upd, state):
     """Разбор одного update: команды и нажатия inline-кнопок настроек."""
+    # чат-управление смотрит первым: свой неймспейс колбэков (cc:*), кнопку
+    # «💬 Чаты», /lockdown и armed compose. Сбой в нём не должен уносить
+    # настройки/вопросы — поэтому изолирован try'ем
+    if chat_control is not None:
+        try:
+            if chat_control.handle_update(cfg, upd, state):
+                return
+        except Exception as e:
+            notify.log("chat_control update error: {}".format(e))
     my_chat = str(cfg.get("chat_id", ""))
 
     cq = upd.get("callback_query")
@@ -798,9 +813,14 @@ def setup_bot_menu(state):
     if not cfg.get("bot_token") or not cfg.get("chat_id"):
         return
     notify.api_call(cfg, "setMyCommands", {"commands": [
+        {"command": "chats", "description": "Чаты Devin — просмотр и управление"},
         {"command": "settings", "description": "Notification settings"},
+        {"command": "lockdown", "description": "Freeze all control (emergency)"},
     ]})
-    if state.get("menu_kb_sent"):
+    # ключ версионируется: состав кнопок менялся (добавилась «💬 Чаты»), и
+    # пользователи старой раскладки никогда бы её не увидели — клавиатура
+    # отправляется заново один раз на версию
+    if state.get("menu_kb_sent_v2"):
         return
     resp = notify.api_call(cfg, "sendMessage", {
         "chat_id": cfg.get("chat_id", ""),
@@ -808,7 +828,7 @@ def setup_bot_menu(state):
         "reply_markup": notify.menu_keyboard(cfg),
     })
     if resp and resp.get("ok"):
-        state["menu_kb_sent"] = True
+        state["menu_kb_sent_v2"] = True
 
 
 def tg_listener(state):
@@ -887,6 +907,11 @@ def main():
                 cycle(cfg, state, quiet, lookback_h, seed=seed_pending)
                 seed_pending = False
                 scan_questions(cfg)
+                if chat_control is not None:
+                    try:
+                        chat_control.tick(cfg, state)
+                    except Exception as e:
+                        notify.log("chat_control tick error: {}".format(e))
                 save_watch_state(state)
         except Exception as e:
             notify.log("watch cycle error: {}".format(e))
