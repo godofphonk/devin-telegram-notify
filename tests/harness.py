@@ -21,7 +21,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # файлы продукта, которые копируются в «клон» на чистой машине
 PRODUCT_FILES = [
     "notify.py", "watch.py", "ensure_watcher.py", "install.py", "uninstall.py",
-    "question_hook.py",
+    "question_hook.py", "acp_bridge.py", "chatdb.py", "chat_control.py",
     "setup_wizard.py", "setup_chat_id.py", "hooks.json", "config.example.json",
     "install-autostart.ps1",
 ]
@@ -127,11 +127,14 @@ class IsolatedEnv:
         n = self._node_counters.get(sid, 0) + 1
         self._node_counters[sid] = n
         raw = chat_message if isinstance(chat_message, str) else json.dumps(chat_message, ensure_ascii=False)
+        parent = n - 1 if n > 1 else None
         con.execute(
-            "INSERT INTO message_nodes (session_id, node_id, chat_message, created_at)"
-            " VALUES (?,?,?,?)",
-            (sid, n, raw, int(time.time()) - seconds_ago),
+            "INSERT INTO message_nodes (session_id, node_id, parent_node_id,"
+            " chat_message, created_at) VALUES (?,?,?,?,?)",
+            (sid, n, parent, raw, int(time.time()) - seconds_ago),
         )
+        # main_chain_id всегда указывает на кончик — как в реальной базе
+        con.execute("UPDATE sessions SET main_chain_id=? WHERE id=?", (n, sid))
         con.commit()
         con.close()
 
