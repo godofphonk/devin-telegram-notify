@@ -3,7 +3,8 @@
 
 Stop-хук Devin не вызывается для дочерних сессий, поэтому этот процесс следит
 за message_nodes напрямую: ход считается завершённым, когда новейшее
-assistant-сообщение не содержит вызовов инструментов и имеет непустой текст.
+assistant-сообщение в видимой main chain не содержит вызовов инструментов
+и имеет непустой текст.
 
 Запускается в фоне (pythonw) через Task Scheduler — см. install-autostart.ps1.
 Конфиг читается заново каждый цикл, логи — в общий notify.log.
@@ -270,7 +271,7 @@ def final_of(raw, nid, ts):
         return None  # инъекция компактизации — агент продолжает работать
     meta = cm.get("metadata") or {}
     key = meta.get("request_id") or cm.get("message_id") or "node:{}".format(nid)
-    return {"key": key, "ts": ts, "text": content}
+    return {"key": key, "ts": ts, "text": content, "nid": nid}
 
 
 def cycle(cfg, state, quiet, lookback_h, seed):
@@ -281,12 +282,25 @@ def cycle(cfg, state, quiet, lookback_h, seed):
         now = time.time()
         cutoff = now - lookback_h * 3600
         meta = {}
-        for sid, title, wdir, hidden in con.execute(
-            "SELECT id, title, working_directory, hidden FROM sessions"
-            " WHERE last_activity_at>=?",
-            (cutoff,),
-        ):
-            meta[sid] = (title, wdir, hidden)
+        try:
+            rows_meta = con.execute(
+                "SELECT id, title, working_directory, hidden, main_chain_id FROM sessions"
+                " WHERE last_activity_at>=?",
+                (cutoff,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # старая схема без main_chain_id — цепочку построить нельзя,
+            # работаем в прежнем fail-open режиме, а не умираем целиком
+            rows_meta = [
+                (sid, title, wdir, hidden, None)
+                for sid, title, wdir, hidden in con.execute(
+                    "SELECT id, title, working_directory, hidden FROM sessions"
+                    " WHERE last_activity_at>=?",
+                    (cutoff,),
+                )
+            ]
+        for sid, title, wdir, hidden, main_chain_id in rows_meta:
+            meta[sid] = (title, wdir, hidden, main_chain_id)
 
         sess_state = state.setdefault("sessions", {})
         gwm = int(state.get("gwm") or 0)
@@ -295,7 +309,7 @@ def cycle(cfg, state, quiet, lookback_h, seed):
         # независимо от финалов, чтобы чат можно было заглушить превентивно
         skip_prefixes0 = tuple(cfg.get("skip_title_prefixes") or ()) + notify.INTERNAL_TITLE_PREFIXES
         known = state.setdefault("known_chats", {})
-        for sid, (title, wdir, hidden) in meta.items():
+        for sid, (title, wdir, hidden, _main_chain_id) in meta.items():
             if hidden or not title or title.startswith(skip_prefixes0):
                 continue
             known[title] = {"title": title, "project": wdir or "", "last": now}
@@ -310,6 +324,7 @@ def cycle(cfg, state, quiet, lookback_h, seed):
         # новые финалы → в ожидание; у сессии актуальное только новейшее.
         # rows отсортированы ASC — более поздний финал той же сессии идёт
         # позже и вытесняет предыдущий в pending
+        chain_cache = {}
         for rowid, sid, nid, ts, raw in rows:
             m = meta.get(sid)
             if m is None or m[2]:  # нет метаданных или скрытая служебная — пропуск
@@ -321,22 +336,44 @@ def cycle(cfg, state, quiet, lookback_h, seed):
             entry.setdefault("keys", [])
             if fin["key"] in entry["keys"]:
                 continue
+            tip = notify.session_main_chain_tip(con, sid, m[3])
+            fin["main"] = bool(notify.node_in_main_chain(con, sid, nid, tip, chain_cache))
             if seed:
                 # совсем первый запуск: существующие финалы помечаем
                 # уведомлёнными молча — иначе шквал уведомлений о прошлом
                 entry["keys"].append(fin["key"])
+                continue
+            cur = entry.get("pending")
+            if cur and cur.get("main") and not fin["main"]:
+                # подтверждённый main-финал нельзя вытеснять боковой веткой —
+                # иначе финал субагента затирал бы легитимный ответ пользователю
                 continue
             entry["pending"] = fin
 
         min_interval = int(cfg.get("min_interval_seconds", 0) or 0)
         skip_prefixes = tuple(cfg.get("skip_title_prefixes") or ()) + notify.INTERNAL_TITLE_PREFIXES
 
+        send_chain_cache = {}
         for sid, entry in list(sess_state.items()):
             pend = entry.get("pending")
             if not pend:
                 continue
             if now - pend["ts"] < quiet:
                 continue  # сообщение могло ещё дописываться — следующий цикл
+            if not pend.get("main") and pend.get("nid") is not None:
+                # вставка ноды и обновление main_chain_id могли попасть в разные
+                # циклы — перепроверяем по свежему кончику перед решением;
+                # всё ещё вне main chain → финал субагента, молчим
+                mrow = meta.get(sid)
+                tip = notify.session_main_chain_tip(con, sid, mrow[3] if mrow else None)
+                if notify.node_in_main_chain(con, sid, pend["nid"], tip, send_chain_cache):
+                    pend["main"] = True
+                else:
+                    notify.log("watch skip side-branch final: {}".format(sid[:12]))
+                    # ключ не консумируем: main-копия с тем же request_id
+                    # при гидратации ещё может прийти и должна пройти
+                    entry["pending"] = None
+                    continue
             m = meta.get(sid)
             title, wdir = (m[0], m[1]) if m else (None, None)
             if title and title.startswith(skip_prefixes):

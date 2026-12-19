@@ -153,6 +153,31 @@ def s4_hook():
             check("эмодзи цел", "🚀" in text)
             check("режим preview inline", "завершил работу" in text)
 
+        # Stop-hook не имеет node_id, но может подтвердить субагентский Stop
+        # по точному тексту, который сохранён только в боковой ветке. Такой Stop
+        # молчит; как только та же нода есть в main chain — это уже видимый финал.
+        mock.clear()
+        main_tip = env.add_tool_turn("alpha")
+        hook_branch_text = "Отчёт субагента через hook path"
+        env.add_final(
+            "alpha", hook_branch_text, request_id="hook-side-final",
+            parent_node_id=main_tip, update_main_chain=False,
+        )
+        env.run("notify.py", input_text=json.dumps({
+            "session_id": "alpha", "last_assistant_message": hook_branch_text,
+        }, ensure_ascii=False), mock_url=mock.url, cwd=wdir)
+        check("hook: side-branch stop молчит", len(mock.by_method("sendMessage")) == 0,
+              mock.by_method("sendMessage"))
+
+        env.add_final(
+            "alpha", hook_branch_text, request_id="hook-side-final",
+            parent_node_id=main_tip, update_main_chain=True,
+        )
+        env.run("notify.py", input_text=json.dumps({
+            "session_id": "alpha", "last_assistant_message": hook_branch_text,
+        }, ensure_ascii=False), mock_url=mock.url, cwd=wdir)
+        check("hook: main-chain stop проходит", len(mock.by_method("sendMessage")) == 1)
+
         # hidden-сессия молчит
         mock.clear()
         env.add_session("hid", "Хидден", wdir, hidden=1)
@@ -230,6 +255,53 @@ def s5_watcher():
         if texts0:
             check("чат альфа в тексте", "Альфа" in texts0[0], texts0[0][:80])
             check("ответ в превью", "Новый ответ агента" in texts0[0], texts0[0][:120])
+
+        # субагент пишет финальный отчёт в БОКОВУЮ ветку message_nodes: формально
+        # это assistant+stop без tool_calls, но он не входит в main_chain и не
+        # является завершением пользовательского хода. Регрессия реального бага:
+        # плоский скан watcher-а принимал такой отчёт за финал основного чата.
+        mock.clear()
+        main_tip = env.add_tool_turn("alpha")
+        env.add_final(
+            "alpha", "Отчёт субагента: задача выполнена",
+            request_id="subagent-side-branch-final",
+            parent_node_id=main_tip, update_main_chain=False,
+        )
+        time.sleep(3)
+        check("subagent side-branch молчит", len(notif_texts(mock)) == 0, notif_texts(mock))
+
+        # финал той же сессии, но уже в main_chain — уведомление обязано дойти
+        env.add_final(
+            "alpha", "Основной агент завершил пользовательский ход",
+            parent_node_id=main_tip, update_main_chain=True,
+        )
+        deadline = time.time() + 8
+        main_texts = []
+        while time.time() < deadline:
+            main_texts = notif_texts(mock)
+            if any("Основной агент" in t for t in main_texts):
+                break
+            time.sleep(0.2)
+        check("main-chain финал уведомлён", any("Основной агент" in t for t in main_texts), main_texts)
+
+        # При гидратации/компакции Devin хранит несколько копий одного сообщения
+        # с одним request_id. Если side-branch копия пришла первой, фильтр не
+        # должен «съесть» ключ до main-chain копии — иначе потеряется легитимный финал.
+        mock.clear()
+        main_tip2 = env.add_tool_turn("alpha")
+        hydrated_text = "Гидратированный финальный ответ основного чата"
+        env.add_final(
+            "alpha", hydrated_text, request_id="hydrated-main-final",
+            parent_node_id=main_tip2, update_main_chain=False,
+        )
+        env.add_final(
+            "alpha", hydrated_text, request_id="hydrated-main-final",
+            parent_node_id=main_tip2, update_main_chain=True,
+        )
+        time.sleep(4)
+        hydrated_hits = [t for t in notif_texts(mock) if hydrated_text in t]
+        check("main-копия после side-копии доходит ровно один раз", len(hydrated_hits) == 1,
+              "{} hits".format(len(hydrated_hits)))
 
         # дедуп: тот же request_id — тишина
         mock.clear()

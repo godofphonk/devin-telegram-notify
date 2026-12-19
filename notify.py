@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -959,6 +960,124 @@ def session_is_hidden(session_id, cfg):
         return False
 
 
+def session_main_chain_tip(con, session_id, fallback=None):
+    """Актуальный main_chain_id сессии; при ошибке чтения — fallback."""
+    try:
+        row = con.execute(
+            "SELECT main_chain_id FROM sessions WHERE id=?", (session_id,)
+        ).fetchone()
+        if row:
+            return row[0]
+    except Exception:
+        pass
+    return fallback
+
+
+def main_chain_nodes(con, session_id, tip):
+    """Множество node_id видимой main chain или None, если цепочку нельзя построить."""
+    if tip is None:
+        return None
+    try:
+        rows = con.execute(
+            "WITH RECURSIVE chain(node_id, parent_node_id) AS ("
+            " SELECT node_id, parent_node_id FROM message_nodes"
+            " WHERE session_id=? AND node_id=?"
+            " UNION ALL"
+            " SELECT mn.node_id, mn.parent_node_id"
+            " FROM message_nodes mn"
+            " JOIN chain c ON mn.node_id=c.parent_node_id AND mn.session_id=?"
+            ") SELECT node_id FROM chain LIMIT 20000",
+            (session_id, tip, session_id),
+        )
+        return {r[0] for r in rows}
+    except Exception as e:
+        log("main chain read error: {}".format(e))
+        return None
+
+
+def node_in_main_chain(con, session_id, node_id, tip, cache):
+    """True, если нода принадлежит пользовательской ветке диалога.
+
+    Субагенты пишут свои transcript-ы в боковые ветки той же sessions.db:
+    их финальное assistant-сообщение выглядит как обычный stop, но не входит
+    в main_chain_id. При битой/старой БД цепочка может быть неизвестна — тогда
+    сохраняем прежнее fail-open поведение, чтобы не терять уведомления вовсе.
+    """
+    if tip is None:
+        return True
+    if session_id not in cache:
+        cache[session_id] = main_chain_nodes(con, session_id, tip)
+    chain = cache[session_id]
+    if chain is None:
+        return True
+    return node_id in chain
+
+
+def stop_text_side_branch_only(session_id, answer_text, cfg, max_age_seconds=180):
+    """True только при positive evidence, что Stop принадлежит боковой ветке.
+
+    У hook payload нет node_id, поэтому точный `last_assistant_message` ищется
+    среди свежих assistant-нод сессии. Фильтр срабатывает, лишь когда такие
+    совпадения есть и НИ ОДНО из них не входит в main chain. Если нода ещё не
+    сохранена, текст отличается или цепочка не читается — возвращаем False и
+    оставляем прежний путь уведомления без изменений.
+    """
+    answer = (answer_text or "").strip()
+    if not session_id or not answer:
+        return False
+    con = None
+    try:
+        con = open_sessions_db(cfg)
+        if con is None:
+            return False
+        # подтверждение повторными чтениями: кончик main chain может обновиться
+        # с небольшой задержкой после записи финальной ноды — подавляем stop,
+        # только если совпадение стабильно остаётся вне цепочки, иначе есть риск
+        # потерять легитимное уведомление о завершении основного хода
+        for attempt in range(3):
+            row = con.execute(
+                "SELECT main_chain_id FROM sessions WHERE id=?", (session_id,)
+            ).fetchone()
+            if not row:
+                return False
+            chain = main_chain_nodes(con, session_id, row[0])
+            if chain is None:
+                return False
+            cutoff = int(time.time()) - max_age_seconds
+            rows = list(con.execute(
+                "SELECT node_id, chat_message FROM message_nodes"
+                " WHERE session_id=? AND created_at>=? ORDER BY node_id DESC LIMIT 500",
+                (session_id, cutoff),
+            ))
+            matched = False
+            for nid, raw in rows:
+                try:
+                    cm = json.loads(raw)
+                except Exception:
+                    continue
+                if cm.get("role") != "assistant" or cm.get("tool_calls"):
+                    continue
+                if (cm.get("content") or "").strip() != answer:
+                    continue
+                matched = True
+                if nid in chain:
+                    return False
+            if not matched:
+                return False
+            if attempt < 2:
+                time.sleep(0.35)
+        return True
+    except Exception as e:
+        log("subagent stop check error: {}".format(e))
+        return False
+    finally:
+        try:
+            if con is not None:
+                con.close()
+        except Exception:
+            pass
+
+
 def main():
     # stdin читаем как байты и декодируем UTF-8 явно: JSON payload по
     # спецификации UTF-8, но sys.stdin на Windows в контексте хука открывается
@@ -1032,12 +1151,16 @@ def main():
         log("skip filtered chat: {!r} проект {}".format(chat_name, project_dir))
         return
 
+    answer_text = payload.get("last_assistant_message")
+    if stop_text_side_branch_only(session_id, answer_text, cfg):
+        log("skip subagent side-branch stop: {}".format(session_id))
+        return
+
     # Антиспам: не чаще, чем раз в min_interval_seconds на одну сессию (0 = выключено)
     min_interval = int(cfg.get("min_interval_seconds", 0) or 0)
     if not antispam_check(session_id, min_interval):
         return
 
-    answer_text = payload.get("last_assistant_message")
     if is_compaction_summary(answer_text):
         # компактизационная сводка — не ответ; сам Stop при этом легитимен
         # (раз Devin его вызвал), поэтому шлём статус без текста

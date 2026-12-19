@@ -17,6 +17,7 @@ import tempfile
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AUTO_PARENT = object()
 
 # файлы продукта, которые копируются в «клон» на чистой машине
 PRODUCT_FILES = [
@@ -89,8 +90,30 @@ class IsolatedEnv:
             cwd=cwd or self.repo,
         )
 
+    def kill_external_watchers(self):
+        """Убить любые живые watch.py процессы вне изолированного repo.
+
+        Глобальный mutex вотчера один на машину, а супервизор MyMultiTool
+        перезапускает живой экземпляр посреди сьюта — однократной остановки
+        в начале недостаточно. На момент спавна изолированные вотчеры этого
+        env ещё не существуют, поэтому всё с 'watch' в cmdline — чужое.
+        """
+        if os.name == "nt":
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+                 "Where-Object { $_.CommandLine -match 'watch\\.py' } | "
+                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
+                capture_output=True, timeout=15,
+            )
+        else:
+            subprocess.run(["pkill", "-f", "watch.py"], capture_output=True, timeout=5)
+        time.sleep(0.3)  # даём ядру щель на освобождение mutex
+
     def spawn(self, script, mock_url=None):
         """Фоновый запуск (вотчер) с отслеживанием для cleanup."""
+        if os.path.basename(script) == "watch.py":
+            self.kill_external_watchers()
         p = subprocess.Popen(
             [sys.executable, os.path.join(self.repo, script)],
             env=self.env(mock_url), cwd=self.repo,
@@ -121,26 +144,36 @@ class IsolatedEnv:
         con.commit()
         con.close()
 
-    def add_node(self, sid, chat_message, seconds_ago=0):
-        """Вставка ноды. chat_message — dict (сериализуется) или готовая строка."""
+    def add_node(self, sid, chat_message, seconds_ago=0, parent_node_id=AUTO_PARENT,
+                 update_main_chain=True):
+        """Вставка ноды. chat_message — dict (сериализуется) или готовая строка.
+
+        По умолчанию нода продолжает линейную main chain. Для имитации веток
+        (subagent transcripts, abandoned retries) можно передать parent_node_id
+        и update_main_chain=False — так работает реальная sessions.db Devin.
+        Возвращает node_id вставленной ноды.
+        """
         con = sqlite3.connect(self.db_path)
         n = self._node_counters.get(sid, 0) + 1
         self._node_counters[sid] = n
         raw = chat_message if isinstance(chat_message, str) else json.dumps(chat_message, ensure_ascii=False)
-        parent = n - 1 if n > 1 else None
+        parent = (n - 1 if n > 1 else None) if parent_node_id is AUTO_PARENT else parent_node_id
         con.execute(
             "INSERT INTO message_nodes (session_id, node_id, parent_node_id,"
             " chat_message, created_at) VALUES (?,?,?,?,?)",
             (sid, n, parent, raw, int(time.time()) - seconds_ago),
         )
-        # main_chain_id всегда указывает на кончик — как в реальной базе
-        con.execute("UPDATE sessions SET main_chain_id=? WHERE id=?", (n, sid))
+        # main_chain_id указывает на кончик видимой ветки; боковые ветки его не двигают
+        if update_main_chain:
+            con.execute("UPDATE sessions SET main_chain_id=? WHERE id=?", (n, sid))
         con.commit()
         con.close()
+        return n
 
-    def add_final(self, sid, text, seconds_ago=0, request_id=None):
+    def add_final(self, sid, text, seconds_ago=0, request_id=None,
+                  parent_node_id=AUTO_PARENT, update_main_chain=True):
         """Финальное assistant-сообщение — структура как в реальной базе."""
-        self.add_node(sid, {
+        return self.add_node(sid, {
             "role": "assistant",
             "content": text,
             "message_id": "msg-{}-{}".format(sid, self._node_counters.get(sid, 0) + 1),
@@ -149,7 +182,8 @@ class IsolatedEnv:
                 "finish_reason": "stop",
                 "is_user_input": None,
             },
-        }, seconds_ago=seconds_ago)
+        }, seconds_ago=seconds_ago, parent_node_id=parent_node_id,
+            update_main_chain=update_main_chain)
 
     def add_tool_turn(self, sid, seconds_ago=0):
         """Промежуточный ход: assistant с tool_calls + tool result — не финал."""
@@ -158,8 +192,8 @@ class IsolatedEnv:
             "tool_calls": [{"id": "t1", "type": "exec"}],
             "message_id": "m", "metadata": {},
         }, seconds_ago=seconds_ago)
-        self.add_node(sid, {"role": "tool", "content": "output", "message_id": "m2", "metadata": {}},
-                      seconds_ago=seconds_ago)
+        return self.add_node(sid, {"role": "tool", "content": "output", "message_id": "m2", "metadata": {}},
+                             seconds_ago=seconds_ago)
 
     # --- файлы среды ---
 
